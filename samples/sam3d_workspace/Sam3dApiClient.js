@@ -35,7 +35,7 @@ export class Sam3dApiClient {
     this.workspaceId = getUrlParamString('workspaceId', 'workspace-local');
     this.mockDelayMs = xb.getUrlParamFloat('mockDelayMs', 4000);
     this.mockModelUrl = getUrlParamString('mockModelUrl', DEFAULT_MODEL_URL);
-    this.backendUrl = getUrlParamString('backendUrl', '').replace(/\/$/, '');
+    this.backendUrl = getUrlParamString('backendUrl', '').replace(/[/\\]+$/, '');
     this.artifactHint = getUrlParamString('artifactHint', '');
     this.useBackend = Boolean(this.backendUrl);
   }
