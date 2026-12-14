@@ -3,14 +3,17 @@
   "compilerOptions": {
     "rootDir": ".",
     "paths": {
-      "rapier3d": ["../../node_modules/@dimforge/rapier3d/rapier"],
-      "troika-three-text": [
-        "../../node_modules/troika-types/packages/troika-three-text/dist/src/index"
-      ],
-      "xrblocks": ["../xrblocks.ts"]
+      "xrblocks": ["../xrblocks.ts"],
+      "netblocks": ["./netblocks/src/index.ts"],
+      "lipsync": ["./lipsync/index.ts"]
     }
   },
   "include": ["**/*.ts"],
-  "exclude": ["**/cli/**/*.ts"],
+  "exclude": [
+    "**/cli/**/*.ts",
+    "**/samples/**/*.ts",
+    "**/*.test.ts",
+    "**/*.test.js"
+  ],
   "references": [{"path": "../../"}]
 }

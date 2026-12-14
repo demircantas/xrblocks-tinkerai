@@ -3,13 +3,15 @@ import * as THREE from 'three';
 import {Core} from './core/Core';
 import {Options} from './core/Options';
 import {Script} from './core/Script';
+import {ui} from './ui/UI';
 import {checkThreeVersion} from './utils/VersionCheck';
 
 checkThreeVersion();
 
 /**
  * The global singleton instance of Core, serving as the main entry point
- * for the entire XR system.
+ * for the entire XR system. This binding is stable for the module lifetime;
+ * disposing Core is terminal.
  */
 export const core = new Core();
 
@@ -43,6 +45,12 @@ export const user = core.user;
 export const world = core.world;
 
 /**
+ * A direct alias to the `Context` instance, which provides agent-facing
+ * observations such as semantic trees, visible objects, and Set-of-Mark views.
+ */
+export const context = core.context;
+
+/**
  * A direct alias to the `AI` instance for integrating generative AI features,
  * including multi-modal understanding, image generation, and live conversation.
  */
@@ -73,13 +81,16 @@ export const input = core.input;
  */
 export const camera = core.camera;
 
+/** Lightweight global UI settings and theme. */
+export {ui};
+
 // --- Function Aliases ---
 // These are bound shortcuts to frequently used methods for convenience.
 
 /**
  * A shortcut for `core.scene.add()`. Adds one or more objects to the scene.
  * @param object - The object(s) to add.
- * @see {@link three#Object3D.add}
+ * @see {@link THREE.Object3D.add}
  */
 export function add(...object: THREE.Object3D[]) {
   return scene.add(...object);
@@ -96,23 +107,11 @@ export function init(options: Options = new Options()) {
 }
 
 /**
- * A shortcut for `core.scriptsManager.initScript()`. Manually initializes a
- * script and its dependencies.
- * @param script - The script to initialize.
- * @see {@link ScriptsManager.initScript}
+ * Manually initializes a Script and resolves after its dependencies and
+ * lifecycle initialization are complete.
  */
 export function initScript(script: Script) {
   return core.scriptsManager.initScript(script);
-}
-
-/**
- * A shortcut for `core.scriptsManager.uninitScript()`. Disposes of a script
- * and removes it from the update loop.
- * @param script - The script to uninitialize.
- * @see {@link ScriptsManager.uninitScript}
- */
-export function uninitScript(script: Script) {
-  return core.scriptsManager.uninitScript(script);
 }
 
 /**
@@ -126,24 +125,13 @@ export function getDeltaTime() {
 }
 
 /**
- * A shortcut for `core.timer.getElapsed()`. Gets the total time in seconds
- * since the application started.
+ * Gets elapsed time in seconds from the simulation or render clock.
+ * Simulation time excludes pauses and is the default.
+ * @param clock - Clock used to measure elapsed time.
  * @returns The elapsed time in seconds.
- * @see {@link THREE.Timer.getElapsed}
  */
-export function getElapsedTime() {
-  return core.timer.getElapsed();
-}
-
-/**
- * Toggles whether the reticle can target the depth-sensing mesh.
- * @param value - True to add the depth mesh as a target, false to
- * remove it.
- */
-export function showReticleOnDepthMesh(value: boolean) {
-  if (core.depth.depthMesh) {
-    core.depth.depthMesh.ignoreReticleRaycast = !value;
-  }
+export function getElapsedTime(clock: 'simulation' | 'render' = 'simulation') {
+  return clock === 'simulation' ? core.elapsedTime : core.timer.getElapsed();
 }
 
 /**

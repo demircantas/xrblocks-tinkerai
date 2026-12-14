@@ -1,0 +1,57 @@
+import {describe, it, expect} from 'vitest';
+
+import {NetObject} from './NetObject';
+import {NetObjectRegistry} from './NetObjectRegistry';
+
+describe('NetObjectRegistry', () => {
+  describe('applyClaim', () => {
+    it.each([
+      ['a', 'b'],
+      ['b', 'a'],
+    ])(
+      'resolves crossed claims deterministically (%s then %s), not by arrival order',
+      (first, second) => {
+        const reg = new NetObjectRegistry();
+        const obj = new NetObject({id: 'cube'});
+        reg.add(obj);
+        reg.applyClaim('cube', first, 1);
+        reg.applyClaim('cube', second, 1);
+        expect(obj.ownerId).toBe('a');
+        expect(reg.applyClaim('cube', 'b', 2)).toBe(true);
+        expect(obj.ownerId).toBe('b');
+        expect(reg.applyClaim('cube', 'a', 1)).toBe(false);
+        expect(obj.ownerId).toBe('b');
+      }
+    );
+
+    it('rejects stale releases and does not resurrect a released claim', () => {
+      const reg = new NetObjectRegistry();
+      const obj = new NetObject({id: 'cube'});
+      reg.add(obj);
+      reg.applyClaim('cube', 'a', 1);
+      reg.applyClaim('cube', 'a', 2);
+      expect(reg.applyRelease('cube', 'a', 1)).toBe(false);
+      expect(obj.ownerId).toBe('a');
+      expect(reg.applyRelease('cube', 'a', 2)).toBe(true);
+      expect(reg.applyClaim('cube', 'a', 2)).toBe(false);
+      expect(obj.ownerId).toBe('');
+      expect(reg.applyClaim('cube', 'b', 3)).toBe(true);
+    });
+  });
+
+  describe('releaseOwnedBy', () => {
+    it('clears ownership of every object owned by the given peer', () => {
+      const reg = new NetObjectRegistry();
+      const a = new NetObject({id: 'a', ownerId: 'peer-A'});
+      const b = new NetObject({id: 'b', ownerId: 'peer-A'});
+      const c = new NetObject({id: 'c', ownerId: 'peer-B'});
+      reg.add(a);
+      reg.add(b);
+      reg.add(c);
+      reg.releaseOwnedBy('peer-A');
+      expect(a.ownerId).toBe('');
+      expect(b.ownerId).toBe('');
+      expect(c.ownerId).toBe('peer-B');
+    });
+  });
+});

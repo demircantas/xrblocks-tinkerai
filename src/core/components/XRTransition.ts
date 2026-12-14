@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 import {Options} from '../Options';
+import {RendererHolder, type WebGLOrWebGPURenderer} from '../RendererTypes';
 import {MeshScript} from '../Script';
 
 /**
@@ -23,9 +24,9 @@ export class XRTransition extends MeshScript<
   THREE.SphereGeometry,
   THREE.MeshBasicMaterial
 > {
-  ignoreReticleRaycast = true;
+  xb = {pointerEvents: 'none' as const};
   static dependencies = {
-    renderer: THREE.WebGLRenderer,
+    rendererHolder: RendererHolder,
     camera: THREE.Camera,
     timer: THREE.Timer,
     scene: THREE.Scene,
@@ -37,7 +38,7 @@ export class XRTransition extends MeshScript<
 
   /** The duration in seconds for the fade-in and fade-out transitions. */
   private transitionTime = 1.5;
-  private renderer!: THREE.WebGLRenderer;
+  private renderer!: WebGLOrWebGPURenderer;
   private scene!: THREE.Scene;
   private sceneCamera!: THREE.Camera;
   private timer!: THREE.Timer;
@@ -51,27 +52,31 @@ export class XRTransition extends MeshScript<
       transparent: true,
       opacity: 0,
       depthTest: false,
+      // Explicitly disable depth writes: WebGL suppresses depth writes when
+      // GL_DEPTH_TEST is disabled, whereas WebGPU maps `depthTest: false` to
+      // `depthCompare: 'always'` and still writes the 1m sphere into the depth
+      // buffer unless `depthWrite` is false.
+      depthWrite: false,
       side: THREE.BackSide, // Render on the inside of the sphere.
     });
     super(geometry, material);
-    this.ignoreReticleRaycast = true;
     this.renderOrder = -Infinity;
   }
 
   init({
-    renderer,
+    rendererHolder,
     camera,
     timer,
     scene,
     options,
   }: {
-    renderer: THREE.WebGLRenderer;
+    rendererHolder: RendererHolder;
     camera: THREE.Camera;
     timer: THREE.Timer;
     scene: THREE.Scene;
     options: Options;
   }) {
-    this.renderer = renderer;
+    this.renderer = rendererHolder.renderer;
     this.sceneCamera = camera;
     this.timer = timer;
     this.scene = scene;

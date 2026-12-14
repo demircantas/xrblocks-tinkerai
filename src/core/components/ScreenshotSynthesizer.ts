@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import {FullScreenQuad} from 'three/addons/postprocessing/Pass.js';
+import type {MeshBasicNodeMaterial} from 'three/webgpu';
 
 import {XRDeviceCamera} from '../../camera/XRDeviceCamera.js';
+import {isWebGPURenderer, type WebGLOrWebGPURenderer} from '../RendererTypes';
 
 // Use a small canvas since a full size canvas can consume a lot of memory and
 // cause toDataUrl to be slow.
@@ -28,6 +30,18 @@ function flipBufferVertically(
   }
 }
 
+/**
+ * Writes `renderer.xr.isPresenting`. Both backends expose it, but the WebGPU
+ * renderer's type marks the accessor read-only.
+ */
+function setXrPresenting(renderer: WebGLOrWebGPURenderer, value: boolean) {
+  (renderer.xr as unknown as {isPresenting: boolean}).isPresenting = value;
+}
+
+function isArrayRenderTarget(target: THREE.RenderTarget | null) {
+  return target?.texture.isArrayTexture === true;
+}
+
 class PendingScreenshotRequest {
   constructor(
     public resolve: (value: string) => void,
@@ -41,15 +55,21 @@ export class ScreenshotSynthesizer {
   private virtualCanvas?: HTMLCanvasElement;
   private virtualBuffer = new Uint8Array();
   // Smaller resolution render target than the main render target.
-  private virtualRenderTarget?: THREE.WebGLRenderTarget;
+  private virtualRenderTarget?: THREE.RenderTarget;
   private virtualRealCanvas?: HTMLCanvasElement;
   private virtualRealBuffer = new Uint8Array();
-  private virtualRealRenderTarget?: THREE.WebGLRenderTarget;
+  private virtualRealRenderTarget?: THREE.RenderTarget;
   private fullScreenQuad?: FullScreenQuad;
+  private webgpuQuad?: {
+    mesh: THREE.Mesh<THREE.PlaneGeometry, MeshBasicNodeMaterial>;
+    camera: THREE.Camera;
+  };
   private renderTargetWidth = DEFAULT_CANVAS_WIDTH;
+  private virtualCaptureInFlight = false;
+  private virtualRealCaptureInFlight = false;
 
-  async onAfterRender(
-    renderer: THREE.WebGLRenderer,
+  onAfterRender(
+    renderer: WebGLOrWebGPURenderer,
     renderSceneFn: () => void,
     deviceCamera?: XRDeviceCamera
   ) {
@@ -60,44 +80,65 @@ export class ScreenshotSynthesizer {
     const haveVirtualOnlyRequests = this.pendingScreenshotRequests.every(
       (request) => !request.overlayOnCamera
     );
-    if (haveVirtualOnlyRequests) {
-      this.createVirtualImageDataURL(renderer, renderSceneFn).then(
-        (virtualImageDataUrl) => {
+    if (haveVirtualOnlyRequests && !this.virtualCaptureInFlight) {
+      this.virtualCaptureInFlight = true;
+      this.createVirtualImageDataURL(renderer, renderSceneFn)
+        .then((virtualImageDataUrl) => {
           this.resolveVirtualOnlyRequests(virtualImageDataUrl);
-        }
-      );
+        })
+        .catch((error: Error) => {
+          this.rejectVirtualOnlyRequests(error);
+        })
+        .finally(() => {
+          this.virtualCaptureInFlight = false;
+        });
     }
 
     const haveVirtualAndRealReqeusts = this.pendingScreenshotRequests.some(
       (request) => request.overlayOnCamera
     );
-    if (haveVirtualAndRealReqeusts && deviceCamera) {
-      this.createVirtualRealImageDataURL(
-        renderer,
-        renderSceneFn,
-        deviceCamera
-      ).then((virtualRealImageDataUrl) => {
-        if (virtualRealImageDataUrl) {
-          this.resolveVirtualRealRequests(virtualRealImageDataUrl);
-        }
-      });
-    } else if (haveVirtualAndRealReqeusts) {
-      throw new Error('No device camera provided');
+    if (
+      haveVirtualAndRealReqeusts &&
+      deviceCamera &&
+      !this.virtualRealCaptureInFlight
+    ) {
+      this.virtualRealCaptureInFlight = true;
+      this.createVirtualRealImageDataURL(renderer, renderSceneFn, deviceCamera)
+        .then((virtualRealImageDataUrl) => {
+          if (virtualRealImageDataUrl) {
+            this.resolveVirtualRealRequests(virtualRealImageDataUrl);
+          }
+        })
+        .catch((error: Error) => {
+          this.rejectVirtualRealRequests(error);
+        })
+        .finally(() => {
+          this.virtualRealCaptureInFlight = false;
+        });
+    } else if (haveVirtualAndRealReqeusts && !deviceCamera) {
+      this.rejectVirtualRealRequests(new Error('No device camera provided'));
     }
   }
 
   private async createVirtualImageDataURL(
-    renderer: THREE.WebGLRenderer,
+    renderer: WebGLOrWebGPURenderer,
     renderSceneFn: () => void
   ) {
-    const mainRenderTarget = renderer.getRenderTarget()!;
+    const mainRenderTarget = renderer.getRenderTarget();
     const isRenderingStereo =
       renderer.xr.isPresenting && renderer.xr.getCamera().cameras.length == 2;
-    const mainRenderTargetSingleViewWidth = isRenderingStereo
-      ? mainRenderTarget.width / 2
-      : mainRenderTarget.width;
+    const mainRenderTargetSize = new THREE.Vector2();
+    if (mainRenderTarget) {
+      mainRenderTargetSize.set(mainRenderTarget.width, mainRenderTarget.height);
+    } else {
+      renderer.getSize(mainRenderTargetSize);
+    }
+    const mainRenderTargetSingleViewWidth =
+      isRenderingStereo && !isArrayRenderTarget(mainRenderTarget)
+        ? mainRenderTargetSize.x / 2
+        : mainRenderTargetSize.x;
     const scaledHeight = Math.round(
-      mainRenderTarget.height *
+      mainRenderTargetSize.y *
         (this.renderTargetWidth / mainRenderTargetSingleViewWidth)
     );
     if (
@@ -105,21 +146,29 @@ export class ScreenshotSynthesizer {
       this.virtualRenderTarget.width != this.renderTargetWidth
     ) {
       this.virtualRenderTarget?.dispose();
-      this.virtualRenderTarget = new THREE.WebGLRenderTarget(
+      this.virtualRenderTarget = this.createRenderTarget(
+        renderer,
         this.renderTargetWidth,
-        scaledHeight,
-        {colorSpace: THREE.SRGBColorSpace}
+        scaledHeight
       );
     }
     const xrIsPresenting = renderer.xr.isPresenting;
-    renderer.xr.isPresenting = false;
     const virtualRenderTarget = this.virtualRenderTarget;
-    renderer.setRenderTarget(virtualRenderTarget);
-    renderer.clearColor();
-    renderer.clearDepth();
-    renderSceneFn();
-    renderer.setRenderTarget(mainRenderTarget);
-    renderer.xr.isPresenting = xrIsPresenting;
+    try {
+      renderer.setRenderTarget(virtualRenderTarget as THREE.WebGLRenderTarget);
+      setXrPresenting(renderer, false);
+      renderer.clearColor();
+      renderer.clearDepth();
+      renderSceneFn();
+    } finally {
+      try {
+        setXrPresenting(renderer, xrIsPresenting);
+      } finally {
+        renderer.setRenderTarget(
+          mainRenderTarget as THREE.WebGLRenderTarget | null
+        );
+      }
+    }
 
     const expectedBufferLength =
       virtualRenderTarget.width * virtualRenderTarget.height * 4;
@@ -127,20 +176,7 @@ export class ScreenshotSynthesizer {
       this.virtualBuffer = new Uint8Array(expectedBufferLength);
     }
     const buffer = this.virtualBuffer;
-    await renderer.readRenderTargetPixelsAsync(
-      virtualRenderTarget,
-      0,
-      0,
-      virtualRenderTarget.width,
-      virtualRenderTarget.height,
-      buffer
-    );
-
-    flipBufferVertically(
-      buffer,
-      virtualRenderTarget.width,
-      virtualRenderTarget.height
-    );
+    await this.readRenderTargetInto(renderer, virtualRenderTarget, buffer);
     const canvas =
       this.virtualCanvas ||
       (this.virtualCanvas = document.createElement('canvas'));
@@ -172,8 +208,21 @@ export class ScreenshotSynthesizer {
     this.pendingScreenshotRequests.length = remainingRequests;
   }
 
+  private rejectVirtualOnlyRequests(error: Error) {
+    let remainingRequests = 0;
+    for (let i = 0; i < this.pendingScreenshotRequests.length; i++) {
+      const request = this.pendingScreenshotRequests[i];
+      if (!request.overlayOnCamera) {
+        request.reject(error);
+      } else {
+        this.pendingScreenshotRequests[remainingRequests++] = request;
+      }
+    }
+    this.pendingScreenshotRequests.length = remainingRequests;
+  }
+
   private async createVirtualRealImageDataURL(
-    renderer: THREE.WebGLRenderer,
+    renderer: WebGLOrWebGPURenderer,
     renderSceneFn: () => void,
     deviceCamera: XRDeviceCamera
   ) {
@@ -190,9 +239,10 @@ export class ScreenshotSynthesizer {
     } else {
       renderer.getSize(mainRenderTargetSize);
     }
-    const mainRenderTargetSingleViewWidth = isRenderingStereo
-      ? mainRenderTargetSize.x / 2
-      : mainRenderTargetSize.y;
+    const mainRenderTargetSingleViewWidth =
+      isRenderingStereo && !isArrayRenderTarget(mainRenderTarget)
+        ? mainRenderTargetSize.x / 2
+        : mainRenderTargetSize.x;
     const scaledHeight = Math.round(
       mainRenderTargetSize.y *
         (this.renderTargetWidth / mainRenderTargetSingleViewWidth)
@@ -202,23 +252,49 @@ export class ScreenshotSynthesizer {
       this.virtualRealRenderTarget.height != scaledHeight
     ) {
       this.virtualRealRenderTarget?.dispose();
-      this.virtualRealRenderTarget = new THREE.WebGLRenderTarget(
+      this.virtualRealRenderTarget = this.createRenderTarget(
+        renderer,
         this.renderTargetWidth,
-        scaledHeight,
-        {colorSpace: THREE.SRGBColorSpace}
+        scaledHeight
       );
     }
 
     const renderTarget = this.virtualRealRenderTarget;
-    renderer.setRenderTarget(renderTarget);
+    let webgpuQuad:
+      | Awaited<ReturnType<ScreenshotSynthesizer['getWebGPUQuad']>>
+      | undefined;
+    if (isWebGPURenderer(renderer)) {
+      webgpuQuad = await this.getWebGPUQuad();
+    }
     const xrIsPresenting = renderer.xr.isPresenting;
-    renderer.xr.isPresenting = false;
-    const quad = this.getFullScreenQuad();
-    (quad.material as THREE.MeshBasicMaterial).map = deviceCamera.texture;
-    quad.render(renderer);
-    renderSceneFn();
-    renderer.xr.isPresenting = xrIsPresenting;
-    renderer.setRenderTarget(mainRenderTarget);
+    const autoClearColor = renderer.autoClearColor;
+    try {
+      renderer.setRenderTarget(renderTarget as THREE.WebGLRenderTarget);
+      setXrPresenting(renderer, false);
+      if (isWebGPURenderer(renderer)) {
+        const quad = webgpuQuad!;
+        quad.mesh.material.map = deviceCamera.texture;
+        renderer.render(quad.mesh, quad.camera);
+      } else {
+        const quad = this.getFullScreenQuad();
+        (quad.material as THREE.MeshBasicMaterial).map = deviceCamera.texture;
+        quad.render(renderer);
+      }
+      renderer.autoClearColor = false;
+      try {
+        renderSceneFn();
+      } finally {
+        renderer.autoClearColor = autoClearColor;
+      }
+    } finally {
+      try {
+        setXrPresenting(renderer, xrIsPresenting);
+      } finally {
+        renderer.setRenderTarget(
+          mainRenderTarget as THREE.WebGLRenderTarget | null
+        );
+      }
+    }
 
     if (
       this.virtualRealBuffer.length !=
@@ -229,16 +305,7 @@ export class ScreenshotSynthesizer {
       );
     }
     const buffer = this.virtualRealBuffer;
-    await renderer.readRenderTargetPixelsAsync(
-      renderTarget,
-      0,
-      0,
-      renderTarget.width,
-      renderTarget.height,
-      buffer
-    );
-
-    flipBufferVertically(buffer, renderTarget.width, renderTarget.height);
+    await this.readRenderTargetInto(renderer, renderTarget, buffer);
     const canvas =
       this.virtualRealCanvas ||
       (this.virtualRealCanvas = document.createElement('canvas'));
@@ -268,6 +335,100 @@ export class ScreenshotSynthesizer {
       }
     }
     this.pendingScreenshotRequests.length = remainingRequests;
+  }
+
+  private rejectVirtualRealRequests(error: Error) {
+    let remainingRequests = 0;
+    for (let i = 0; i < this.pendingScreenshotRequests.length; i++) {
+      const request = this.pendingScreenshotRequests[i];
+      if (request.overlayOnCamera) {
+        request.reject(error);
+      } else {
+        this.pendingScreenshotRequests[remainingRequests++] = request;
+      }
+    }
+    this.pendingScreenshotRequests.length = remainingRequests;
+  }
+
+  private createRenderTarget(
+    renderer: WebGLOrWebGPURenderer,
+    width: number,
+    height: number
+  ): THREE.RenderTarget {
+    // WebGLRenderer wants a WebGLRenderTarget; WebGPURenderer renders into the
+    // base class.
+    return isWebGPURenderer(renderer)
+      ? new THREE.RenderTarget(width, height, {
+          colorSpace: THREE.SRGBColorSpace,
+        })
+      : new THREE.WebGLRenderTarget(width, height, {
+          colorSpace: THREE.SRGBColorSpace,
+        });
+  }
+
+  /**
+   * Reads `target` into `buffer` as top-down RGBA8. WebGL readbacks are
+   * bottom-up, native WebGPU readbacks are top-down but row-padded to 256
+   * bytes, and the WebGPU renderer's WebGL2 fallback is bottom-up again (the
+   * same conventions as SimulatorDepthWebGPURenderer).
+   */
+  private async readRenderTargetInto(
+    renderer: WebGLOrWebGPURenderer,
+    target: THREE.RenderTarget,
+    buffer: Uint8Array
+  ): Promise<void> {
+    const width = target.width;
+    const height = target.height;
+    if (!isWebGPURenderer(renderer)) {
+      await renderer.readRenderTargetPixelsAsync(
+        target as THREE.WebGLRenderTarget,
+        0,
+        0,
+        width,
+        height,
+        buffer
+      );
+      flipBufferVertically(buffer, width, height);
+      return;
+    }
+    const readback = (await renderer.readRenderTargetPixelsAsync(
+      target,
+      0,
+      0,
+      width,
+      height
+    )) as Uint8Array;
+    const rowBytes = width * 4;
+    const srcStride =
+      readback.length > buffer.length
+        ? Math.ceil(rowBytes / 256) * 256
+        : rowBytes;
+    const isWebGLFallback =
+      'isWebGLBackend' in renderer.backend &&
+      renderer.backend.isWebGLBackend === true;
+    for (let y = 0; y < height; y++) {
+      const srcRow = isWebGLFallback ? height - 1 - y : y;
+      const srcOffset = srcRow * srcStride;
+      buffer.set(
+        readback.subarray(srcOffset, srcOffset + rowBytes),
+        y * rowBytes
+      );
+    }
+  }
+
+  /** Full-screen textured quad for the WebGPU device-camera overlay path. */
+  private async getWebGPUQuad() {
+    if (!this.webgpuQuad) {
+      const {MeshBasicNodeMaterial} = await import('three/webgpu');
+      this.webgpuQuad = {
+        mesh: new THREE.Mesh(
+          new THREE.PlaneGeometry(2, 2),
+          new MeshBasicNodeMaterial({transparent: true})
+        ),
+        camera: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1),
+      };
+    }
+    return this.webgpuQuad;
   }
 
   private getFullScreenQuad() {

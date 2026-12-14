@@ -1,36 +1,56 @@
 import * as THREE from 'three';
-import {FullScreenQuad} from 'three/addons/postprocessing/Pass.js';
-import type {SparkRenderer} from '@sparkjsdev/spark';
 
 import {XRDeviceCamera} from '../camera/XRDeviceCamera.js';
 import {Registry} from '../core/components/Registry';
-import {XREffects} from '../core/components/XREffects';
 import {Options} from '../core/Options';
+import type {WebGLOrWebGPURenderer} from '../core/RendererTypes';
 import {Script} from '../core/Script';
 import {Depth} from '../depth/Depth';
 import {Input} from '../input/Input';
+import {Interaction} from '../interaction/Interaction';
+import {Physics} from '../physics/Physics';
 
+import {SimulatorBackgroundVideo} from './internal/compositing/SimulatorBackgroundVideo';
+import {
+  createSimulatorCompositor,
+  type SimulatorCompositor,
+} from './internal/compositing/SimulatorCompositor';
 import {SimulatorCamera} from './SimulatorCamera';
 import {AVERAGE_IPD_METERS, SimulatorRenderMode} from './SimulatorConstants';
 import {SimulatorControllerState} from './SimulatorControllerState';
 import {SimulatorControls} from './SimulatorControls';
-import {SimulatorDepth} from './SimulatorDepth';
+import {SimulatorDisplayFov} from './SimulatorDisplayFov';
+import {SimulatorDepth} from './scene/SimulatorDepth';
 import {SimulatorHands} from './SimulatorHands';
 import {SimulatorInterface} from './SimulatorInterface';
+import {SimulatorNavMesh} from './internal/navmesh/SimulatorNavMesh';
 import {SimulatorOptions} from './SimulatorOptions';
-import {SimulatorScene} from './SimulatorScene';
+import type {SimulatorEnvironment} from './SimulatorOptions';
+import {SimulatorScene} from './scene/SimulatorScene';
 import {SimulatorUser} from './SimulatorUser';
-import {SimulatorWorld} from './SimulatorWorld';
-import {SparkRendererHolder} from '../utils/SparkRendererHolder';
+import {SimulatorEnvironmentManager} from './scene/SimulatorEnvironmentManager';
+import type {SimulatorLocations} from './scene/SimulatorEnvironmentManifest';
+import {SimulatorObjectDetectionSource} from '../world/objects/SimulatorObjectDetectionSource';
+import {
+  type SimulatorObjects,
+  SimulatorObjectsManager,
+} from './scene/SimulatorObjects';
+import {SimulatorPhysics} from './scene/SimulatorPhysics';
+import {SimulatorWorld} from './scene/SimulatorWorld';
 import {World} from '../world/World';
 
+export interface SimulatorUserPath {
+  target: THREE.Vector3;
+  path: THREE.Vector3[];
+}
+
 export class Simulator extends Script {
-  static dependencies = {
+  private static readonly dependencies = {
     simulatorOptions: SimulatorOptions,
     input: Input,
+    interaction: Interaction,
     timer: THREE.Timer,
     camera: THREE.Camera,
-    renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     registry: Registry,
     options: Options,
@@ -40,6 +60,11 @@ export class Simulator extends Script {
   editorIcon = 'simulation';
   simulatorScene = new SimulatorScene();
   simulatorWorld = new SimulatorWorld();
+  private readonly navMesh = new SimulatorNavMesh();
+  private simulatorObjects = new SimulatorObjectsManager();
+  objects: SimulatorObjects = this.simulatorObjects;
+  private environment?: SimulatorEnvironmentManager;
+  private simulatorPhysics?: SimulatorPhysics;
   depth = new SimulatorDepth(this.simulatorScene);
   // Controller poses relative to the camera.
   simulatorControllerState = new SimulatorControllerState();
@@ -52,45 +77,57 @@ export class Simulator extends Script {
   controls = new SimulatorControls(
     this.simulatorControllerState,
     this.hands,
+    this.navMesh,
     this.setStereoRenderMode.bind(this),
     this.userInterface
   );
   renderDepthPass = false;
   renderMode = SimulatorRenderMode.DEFAULT;
   stereoCameras: THREE.Camera[] = [];
-  effects?: XREffects;
 
-  // Render target for the virtual scene.
-  virtualSceneRenderTarget?: THREE.WebGLRenderTarget;
-  virtualSceneFullScreenQuad?: FullScreenQuad;
-  backgroundVideoQuad?: FullScreenQuad;
-  videoElement?: HTMLVideoElement;
-
-  camera?: SimulatorCamera;
+  simulatorCamera?: SimulatorCamera;
   options!: SimulatorOptions;
-  renderer!: THREE.WebGLRenderer;
   mainCamera!: THREE.Camera;
   mainScene!: THREE.Scene;
 
   private initialized = false;
-  private renderSimulatorSceneToCanvasBound =
-    this.renderSimulatorSceneToCanvas.bind(this);
-  private sparkRenderer?: SparkRenderer;
+  private compositor?: SimulatorCompositor;
+  private readonly backgroundVideo = new SimulatorBackgroundVideo();
+  private currentVideoTexture?: THREE.Texture;
   private registry?: Registry;
+  private world?: World;
+  private objectDetectionSource?: SimulatorObjectDetectionSource;
+  private deviceCamera?: XRDeviceCamera;
+  private useSimulatorObjectDetection = false;
+  private displayFov?: SimulatorDisplayFov;
 
   constructor(
-    private renderMainScene: (cameraOverride?: THREE.Camera) => void
+    private renderMainScene: (cameraOverride?: THREE.Camera) => void,
+    public renderer?: WebGLOrWebGPURenderer
   ) {
     super();
+    this.renderer = renderer;
     this.add(this.simulatorUser);
+  }
+
+  get userMovementConstrained() {
+    return this.navMesh.constrained;
+  }
+
+  moveUser(desiredCameraPosition: THREE.Vector3) {
+    this.navMesh.applyUserMovement(this.mainCamera, desiredCameraPosition);
+  }
+
+  findRandomUserPath(): SimulatorUserPath | null {
+    return this.navMesh.findRandomPathFrom(this.mainCamera.position);
   }
 
   async init({
     simulatorOptions,
     input,
+    interaction,
     timer,
     camera,
-    renderer,
     scene,
     registry,
     options,
@@ -99,9 +136,9 @@ export class Simulator extends Script {
   }: {
     simulatorOptions: SimulatorOptions;
     input: Input;
+    interaction: Interaction;
     timer: THREE.Timer;
     camera: THREE.Camera;
-    renderer: THREE.WebGLRenderer;
     scene: THREE.Scene;
     registry: Registry;
     options: Options;
@@ -109,25 +146,121 @@ export class Simulator extends Script {
     world: World;
   }) {
     if (this.initialized) return;
+    const renderer = this.renderer ?? registry.get(THREE.WebGLRenderer);
+    if (!renderer) {
+      throw new Error('Simulator requires a renderer instance.');
+    }
+    this.renderer = renderer;
     // Get optional dependencies from the registry.
     const deviceCamera = registry.get(XRDeviceCamera);
+    this.deviceCamera = deviceCamera;
+    const physics = registry.get(Physics);
+    this.simulatorPhysics =
+      physics && simulatorOptions.physics.enabled
+        ? new SimulatorPhysics(physics, simulatorOptions.handPhysics)
+        : undefined;
     this.options = simulatorOptions;
+    this.mainCamera = camera;
+    this.displayFov = new SimulatorDisplayFov(
+      camera,
+      this.stereoCameras,
+      simulatorOptions
+    );
+    this.displayFov.apply();
+    this.mainScene = scene;
+    this.registry = registry;
+    this.world = world;
+    this.simulatorScene.add(this.navMesh.debugVisualization);
+    this.navMesh.showDebugVisualizations(
+      this.options.navMesh.showDebugVisualizations
+    );
     camera.position.copy(this.options.initialCameraPosition);
-    this.userInterface.init(simulatorOptions, this.controls, this.hands);
-    renderer.autoClearColor = false;
-    await this.simulatorScene.init(simulatorOptions);
-    await this.simulatorWorld.init(options, world);
-    this.hands.init({input});
-    this.controls.init({camera, input, timer, renderer, simulatorOptions});
-    if (deviceCamera && !this.camera) {
-      this.camera = new SimulatorCamera(renderer);
-      this.camera.init();
-      deviceCamera.registerSimulatorCamera(this.camera);
+    if (
+      deviceCamera &&
+      !this.simulatorCamera &&
+      this.options.deviceCamera.enabled
+    ) {
+      this.simulatorCamera = new SimulatorCamera(renderer);
+      this.simulatorCamera.init();
+      deviceCamera.registerSimulatorCamera(this.simulatorCamera);
     }
+    deviceCamera?.init();
+    this.compositor = await createSimulatorCompositor(
+      {
+        renderer,
+        simulatorScene: this.simulatorScene,
+        renderMainScene: this.renderMainScene,
+        registry,
+        simulatorCamera: this.simulatorCamera,
+        stencil: options.stencil,
+        blendingMode: this.options.blendingMode,
+      },
+      this.options.renderToRenderTexture
+    );
+    await this.simulatorWorld.init(options, world);
+    this.simulatorObjects.init(renderer, this.simulatorPhysics);
+    this.environment = new SimulatorEnvironmentManager(
+      simulatorOptions,
+      renderer,
+      this.simulatorScene,
+      this.simulatorObjects,
+      this.navMesh,
+      this.simulatorWorld,
+      this.simulatorPhysics,
+      this.setVideoPath.bind(this)
+    );
+    const initialEnvironment =
+      this.options.environments[this.options.activeEnvironmentIndex];
+    if (!initialEnvironment) {
+      throw new Error(
+        `Simulator environment index ${this.options.activeEnvironmentIndex} does not exist.`
+      );
+    }
+    await this.environment.setEnvironment(initialEnvironment);
+    await this.environment.resolveEnvironmentNames(this.options.environments);
+    await this.userInterface.init(
+      simulatorOptions,
+      this.controls,
+      this.hands,
+      input,
+      this.activateEnvironment.bind(this),
+      !!this.simulatorPhysics,
+      {
+        isAvailable: () => !!this.activeEnvironmentManifest?.lighting,
+        isEnabled: () => this.dayNightEnabled,
+        getTimeOfDay: () => this.environment?.timeOfDay ?? 0,
+        setEnabled: (enabled) => this.setDayNightEnabled(enabled),
+        setTimeOfDay: (timeOfDay) => void this.setTimeOfDay(timeOfDay),
+      }
+    );
+    this.useSimulatorObjectDetection =
+      options.world.objects.enabled && options.world.objects.simulatorOverride;
+    if (this.useSimulatorObjectDetection && world.objects) {
+      this.objectDetectionSource = new SimulatorObjectDetectionSource(
+        camera,
+        this.simulatorScene,
+        this.objects
+      );
+      world.objects.setSimulatorSource(this.objectDetectionSource);
+    }
+    await this.hands.init({
+      input,
+      physics: this.simulatorPhysics,
+      camera,
+      simulatorOptions,
+    });
+    this.controls.init({
+      camera,
+      input,
+      interaction,
+      timer,
+      renderer,
+      simulatorOptions,
+    });
 
     if (options.depth.enabled) {
       this.renderDepthPass = true;
-      this.depth.init(renderer, camera, depth);
+      await this.depth.init(renderer, camera, depth);
     }
     scene.add(camera);
 
@@ -135,53 +268,162 @@ export class Simulator extends Script {
       this.setupStereoCameras(camera);
     }
 
-    if (this.options.videoPath) {
-      this.videoElement = document.createElement('video');
-      this.videoElement.src = this.options.videoPath;
-      this.videoElement.loop = true;
-      this.videoElement.muted = true;
-      this.videoElement.play().catch((e) => {
-        console.error(
-          `Simulator: Failed to play video at ${this.options.videoPath}`,
-          e
-        );
-      });
-      this.videoElement.addEventListener('error', () => {
-        console.error(
-          `Simulator: Error loading video at ${this.options.videoPath}`,
-          this.videoElement?.error
-        );
-      });
-
-      const videoTexture = new THREE.VideoTexture(this.videoElement);
-      videoTexture.colorSpace = THREE.SRGBColorSpace;
-      this.backgroundVideoQuad = new FullScreenQuad(
-        new THREE.MeshBasicMaterial({map: videoTexture})
-      );
-    }
-
-    this.virtualSceneRenderTarget = new THREE.WebGLRenderTarget(
-      renderer.domElement.width,
-      renderer.domElement.height,
-      {stencilBuffer: options.stencil}
-    );
-    const virtualSceneMaterial = new THREE.MeshBasicMaterial({
-      map: this.virtualSceneRenderTarget.texture,
-      transparent: true,
-    });
-    if (this.options.blendingMode === 'screen') {
-      virtualSceneMaterial.blending = THREE.CustomBlending;
-      virtualSceneMaterial.blendSrc = THREE.OneFactor;
-      virtualSceneMaterial.blendDst = THREE.OneMinusSrcColorFactor;
-      virtualSceneMaterial.blendEquation = THREE.AddEquation;
-    }
-    this.virtualSceneFullScreenQuad = new FullScreenQuad(virtualSceneMaterial);
-
-    this.renderer = renderer;
-    this.mainCamera = camera;
-    this.mainScene = scene;
-    this.registry = registry;
     this.initialized = true;
+    this.userInterface.startOverlayInstructionsTimer(
+      this.options,
+      this.controls.simulatorMode
+    );
+  }
+
+  /**
+   * Loads and activates a simulator environment at runtime.
+   */
+  async setEnvironment(manifestPath: string): Promise<void>;
+  async setEnvironment(name: string, manifestPath: string): Promise<void>;
+  async setEnvironment(nameOrPath: string, manifestPath?: string) {
+    await this.activateEnvironment(
+      manifestPath
+        ? {name: nameOrPath, manifestPath}
+        : {manifestPath: nameOrPath}
+    );
+  }
+
+  private async activateEnvironment(environment: SimulatorEnvironment) {
+    if (!this.initialized || !this.environment) {
+      throw new Error('Simulator is not initialized.');
+    }
+    const index = this.options.environments.findIndex(
+      (candidate) => candidate.manifestPath === environment.manifestPath
+    );
+    if (index !== -1) {
+      this.options.activeEnvironmentIndex = index;
+    }
+    await this.environment.setEnvironment(environment);
+    this.userInterface.syncLightingState();
+  }
+
+  get activeEnvironment() {
+    return this.environment?.activeEnvironment;
+  }
+
+  get activeEnvironmentManifest() {
+    return this.environment?.manifest;
+  }
+
+  /** Returns the named world-space locations for the active environment. */
+  getLocations(): SimulatorLocations {
+    return this.environment?.manifest?.locations ?? {};
+  }
+
+  /**
+   * Sets the time of day for the active environment's day/night lighting
+   * (0 = day endpoint, 1 = night endpoint). Initializes the lighting lazily
+   * on first use. No-op when the active environment declares no day/night
+   * lighting.
+   */
+  async setTimeOfDay(t: number): Promise<void> {
+    await this.environment?.setTimeOfDay(t);
+    this.userInterface.syncLightingState();
+  }
+
+  /**
+   * Fetches the active environment's night bake ahead of first use so the
+   * day/night lighting can start without a visible delay. No-op when the
+   * active environment declares no day/night lighting.
+   */
+  async preloadDayNight(): Promise<void> {
+    await this.environment?.preloadDayNight();
+  }
+
+  /**
+   * Enables or disables day/night lighting for the active environment. The
+   * DayNightCycle chunk and the night bake are only fetched on first enable,
+   * never at environment load. No-op when the active environment declares no
+   * day/night lighting.
+   */
+  async setDayNightEnabled(enabled: boolean): Promise<void> {
+    await this.environment?.setDayNightEnabled(enabled);
+    this.userInterface.syncLightingState();
+  }
+
+  /** True when day/night lighting is enabled for the active environment. */
+  get dayNightEnabled(): boolean {
+    return this.environment?.dayNightEnabled ?? false;
+  }
+
+  physicsStep() {
+    this.simulatorPhysics?.step();
+    this.simulatorObjects.physicsStep();
+  }
+
+  override onXRSessionStarted() {
+    if (this.useSimulatorObjectDetection) {
+      this.world?.objects?.clear();
+    }
+    this.world?.objects?.setSimulatorSource(undefined);
+    this.environment?.suspendSensing();
+  }
+
+  override onXRSessionEnded() {
+    if (this.useSimulatorObjectDetection) {
+      this.world?.objects?.clear();
+      this.world?.objects?.setSimulatorSource(this.objectDetectionSource);
+    }
+    this.environment?.resumeSensing();
+  }
+
+  override dispose() {
+    let firstError: unknown;
+    const cleanups = [
+      () => {
+        const displayFov = this.displayFov;
+        this.displayFov = undefined;
+        displayFov?.dispose();
+      },
+      () => this.controls.dispose(),
+      () => this.userInterface.dispose(),
+      () => this.hands.dispose(),
+      () => this.depth.dispose(),
+      () => {
+        const deviceCamera = this.deviceCamera;
+        this.deviceCamera = undefined;
+        deviceCamera?.registerSimulatorCamera(undefined);
+      },
+      () => {
+        const simulatorCamera = this.simulatorCamera;
+        this.simulatorCamera = undefined;
+        simulatorCamera?.dispose();
+      },
+      () => this.world?.objects?.setSimulatorSource(undefined),
+      () => {
+        const environment = this.environment;
+        this.environment = undefined;
+        environment?.dispose();
+      },
+      () => {
+        const simulatorPhysics = this.simulatorPhysics;
+        this.simulatorPhysics = undefined;
+        simulatorPhysics?.dispose();
+      },
+      () => this.setVideoPath(undefined),
+      () => this.backgroundVideo.dispose(),
+      () => {
+        const compositor = this.compositor;
+        this.compositor = undefined;
+        compositor?.dispose();
+      },
+    ];
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch (error: unknown) {
+        firstError ??= error;
+      }
+    }
+    this.renderDepthPass = false;
+    this.renderer = undefined;
+    this.initialized = false;
+    if (firstError !== undefined) throw firstError;
   }
 
   simulatorUpdate() {
@@ -217,21 +459,6 @@ export class Simulator extends Script {
     this.setStereoRenderMode(SimulatorRenderMode.STEREO_LEFT);
   }
 
-  onBeforeSimulatorSceneRender() {
-    if (this.camera) {
-      this.camera.onBeforeSimulatorSceneRender(
-        this.mainCamera,
-        this.renderSimulatorSceneToCanvasBound
-      );
-    }
-  }
-
-  onSimulatorSceneRendered() {
-    if (this.camera) {
-      this.camera.onSimulatorSceneRendered();
-    }
-  }
-
   getRenderCamera() {
     return {
       [SimulatorRenderMode.DEFAULT]: this.mainCamera,
@@ -240,61 +467,18 @@ export class Simulator extends Script {
     }[this.renderMode];
   }
 
-  // Called by core when the simulator is running.
-  renderScene() {
-    if (!this.renderer) return;
-    if (!this.options.renderToRenderTexture) return;
-    // Allocate a new render target if the resolution changes.
-    if (
-      this.virtualSceneRenderTarget!.width != this.renderer.domElement.width ||
-      this.virtualSceneRenderTarget!.height != this.renderer.domElement.height
-    ) {
-      const stencilEnabled = !!this.virtualSceneRenderTarget?.stencilBuffer;
-      this.virtualSceneRenderTarget!.dispose();
-      this.virtualSceneRenderTarget = new THREE.WebGLRenderTarget(
-        this.renderer.domElement.width,
-        this.renderer.domElement.height,
-        {stencilBuffer: stencilEnabled}
-      );
-      (
-        this.virtualSceneFullScreenQuad!.material as THREE.MeshBasicMaterial
-      ).map = this.virtualSceneRenderTarget.texture;
-    }
-    this.sparkRenderer =
-      this.sparkRenderer || this.registry!.get(SparkRendererHolder)?.renderer;
-    if (this.sparkRenderer) {
-      this.sparkRenderer.defaultView.encodeLinear = true;
-    }
-    this.renderer.setRenderTarget(this.virtualSceneRenderTarget!);
-    this.renderer.clear();
-    this.renderMainScene(this.getRenderCamera());
+  /**
+   * Renders one complete simulator frame (physical environment + virtual scene)
+   * to the default framebuffer. Called by Core when the simulator is running.
+   */
+  renderFrame() {
+    if (!this.initialized || !this.compositor) return;
+    this.displayFov?.apply();
+    this.compositor.renderFrame(this.getRenderCamera(), this.mainCamera);
   }
 
-  // Renders the simulator scene onto the main canvas.
-  // Then composites the virtual render with the simulator render.
-  // Called by core after renderScene.
-  renderSimulatorScene() {
-    this.onBeforeSimulatorSceneRender();
-    this.renderSimulatorSceneToCanvas(this.getRenderCamera());
-    this.onSimulatorSceneRendered();
-    if (this.options.renderToRenderTexture) {
-      this.virtualSceneFullScreenQuad!.render(this.renderer);
-    } else {
-      // Temporary workaround since splats look faded when rendered to a render
-      // texture.
-      this.renderMainScene(this.getRenderCamera());
-    }
-  }
-
-  private renderSimulatorSceneToCanvas(camera: THREE.Camera) {
-    if (this.sparkRenderer) {
-      this.sparkRenderer.defaultView.encodeLinear = false;
-    }
-    this.renderer.setRenderTarget(null);
-    if (this.backgroundVideoQuad) {
-      this.backgroundVideoQuad.render(this.renderer);
-    }
-    this.renderer.render(this.simulatorScene, camera);
-    this.renderer.clearDepth();
+  private setVideoPath(path?: string) {
+    this.currentVideoTexture = this.backgroundVideo.setPath(path);
+    this.compositor?.setBackgroundVideo(this.currentVideoTexture);
   }
 }

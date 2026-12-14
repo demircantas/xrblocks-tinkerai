@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 
+import {
+  RendererHolder,
+  type WebGLOrWebGPURenderer,
+} from '../../core/RendererTypes';
 import {Script} from '../../core/Script';
+import {disposeMaterial} from '../../utils/ThreeDisposal';
 import {WorldOptions} from '../WorldOptions';
 
 import {DetectedPlane} from './DetectedPlane';
@@ -11,12 +16,13 @@ import {SimulatorPlane} from './SimulatorPlane';
  * API. It creates, updates, and removes `Plane` mesh objects in the scene.
  */
 export class PlaneDetector extends Script {
-  static dependencies = {options: WorldOptions, renderer: THREE.WebGLRenderer};
+  static dependencies = {options: WorldOptions, rendererHolder: RendererHolder};
 
   /**
    * A map from the WebXR `XRPlane` object to our custom `DetectedPlane` mesh.
    */
-  private _detectedPlanes = new Map<XRPlane, DetectedPlane>();
+  private _detectedPlanes = new Map<XRPlane | SimulatorPlane, DetectedPlane>();
+  private _lastChangedTimes = new WeakMap<DetectedPlane, number>();
 
   /**
    * The material used for visualizing planes when debugging.
@@ -27,7 +33,7 @@ export class PlaneDetector extends Script {
    * The reference space used for poses.
    */
   private _xrRefSpace?: XRReferenceSpace;
-  private renderer!: THREE.WebGLRenderer;
+  private renderer!: WebGLOrWebGPURenderer;
 
   private usingSimulatorPlanes = false;
 
@@ -36,12 +42,12 @@ export class PlaneDetector extends Script {
    */
   override init({
     options,
-    renderer,
+    rendererHolder,
   }: {
     options: WorldOptions;
-    renderer: THREE.WebGLRenderer;
+    rendererHolder: RendererHolder;
   }) {
-    this.renderer = renderer;
+    this.renderer = rendererHolder.renderer;
     if (options.planes.showDebugVisualizations) {
       this._debugMaterial = new THREE.MeshBasicMaterial({
         color: 0xffff00,
@@ -74,10 +80,11 @@ export class PlaneDetector extends Script {
         // Plane already exists, check if it needs an update.
         if (
           xrPlane.lastChangedTime >
-          (existingPlaneMesh.xrPlane?.lastChangedTime || 0)
+          (this._lastChangedTimes.get(existingPlaneMesh) ?? 0)
         ) {
-          this._updatePlaneMesh(frame, existingPlaneMesh, xrPlane);
+          this._updatePlaneMesh(existingPlaneMesh, xrPlane);
         }
+        this._updatePlanePose(frame, existingPlaneMesh, xrPlane);
       } else {
         // This is a newly detected plane.
         this._addPlaneMesh(frame, xrPlane);
@@ -99,6 +106,7 @@ export class PlaneDetector extends Script {
     const material =
       this._debugMaterial || new THREE.MeshBasicMaterial({visible: false});
     const planeMesh = new DetectedPlane(xrPlane, material);
+    this._lastChangedTimes.set(planeMesh, xrPlane.lastChangedTime);
 
     this._updatePlanePose(frame, planeMesh, xrPlane);
 
@@ -108,39 +116,41 @@ export class PlaneDetector extends Script {
   }
 
   /**
-   * Updates an existing `DetectedPlane` mesh's geometry and pose.
-   * @param frame - WebXR frame.
+   * Updates an existing `DetectedPlane` mesh's geometry.
    * @param planeMesh - The mesh to update.
    * @param xrPlane - The updated plane data.
    */
-  private _updatePlaneMesh(
-    frame: XRFrame,
-    planeMesh: DetectedPlane,
-    xrPlane: XRPlane
-  ) {
+  private _updatePlaneMesh(planeMesh: DetectedPlane, xrPlane: XRPlane) {
     // Recreate geometry from the new polygon.
     const newVertices = xrPlane.polygon.map((p) => new THREE.Vector2(p.x, p.z));
     const newShape = new THREE.Shape(newVertices);
     const newGeometry = new THREE.ShapeGeometry(newShape);
+    newGeometry.rotateX(Math.PI / 2);
 
     planeMesh.geometry.dispose();
     planeMesh.geometry = newGeometry;
-    planeMesh.xrPlane = xrPlane; // Update the reference.
-
-    this._updatePlanePose(frame, planeMesh, xrPlane);
+    this._lastChangedTimes.set(planeMesh, xrPlane.lastChangedTime);
   }
 
   /**
    * Removes a `Plane` mesh from the scene and disposes of its resources.
    * @param xrPlane - The WebXR plane object to remove.
    */
-  private _removePlaneMesh(xrPlane: XRPlane) {
+  private _removePlaneMesh(xrPlane: XRPlane | SimulatorPlane) {
     const planeMesh = this._detectedPlanes.get(xrPlane);
     if (planeMesh) {
-      planeMesh.geometry.dispose();
+      this.disposePlaneMesh(planeMesh);
       this.remove(planeMesh);
       this._detectedPlanes.delete(xrPlane);
     }
+  }
+
+  private disposePlaneMesh(planeMesh: DetectedPlane) {
+    planeMesh.geometry.dispose();
+    disposeMaterial(
+      planeMesh.material,
+      this._debugMaterial ? new Set([this._debugMaterial]) : undefined
+    );
   }
 
   /**
@@ -195,15 +205,35 @@ export class PlaneDetector extends Script {
     const material =
       this._debugMaterial || new THREE.MeshBasicMaterial({visible: false});
     const planeMesh = new DetectedPlane(null, material, plane);
+    this._detectedPlanes.set(plane, planeMesh);
     this.add(planeMesh);
     return planeMesh;
   }
 
   setSimulatorPlanes(planes: SimulatorPlane[]) {
     this.usingSimulatorPlanes = true;
-    this._detectedPlanes.clear();
+    for (const plane of Array.from(this._detectedPlanes.keys())) {
+      this._removePlaneMesh(plane);
+    }
     for (const plane of planes) {
       this._addSimulatorPlaneMesh(plane);
     }
+  }
+
+  clearSimulatorPlanes() {
+    if (!this.usingSimulatorPlanes) return;
+    for (const plane of Array.from(this._detectedPlanes.keys())) {
+      this._removePlaneMesh(plane);
+    }
+    this.usingSimulatorPlanes = false;
+  }
+
+  override dispose() {
+    for (const plane of Array.from(this._detectedPlanes.keys())) {
+      this._removePlaneMesh(plane);
+    }
+    this._debugMaterial?.dispose();
+    this.usingSimulatorPlanes = false;
+    this._xrRefSpace = undefined;
   }
 }

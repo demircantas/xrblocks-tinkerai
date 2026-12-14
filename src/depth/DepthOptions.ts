@@ -18,6 +18,8 @@ export class DepthMeshOptions {
   // Whether to always update the full resolution geometry.
   updateFullResolutionGeometry = false;
   colliderUpdateFps = 5;
+  /** FPS cap for depth mesh geometry updates. 0 = update every frame. */
+  depthMeshUpdateFps = 0;
   depthFullResolution = 160;
   ignoreEdgePixels = 3;
 }
@@ -33,10 +35,13 @@ export class DepthOptions {
     applyKawaseBlur: false,
   };
   // Occlusion pass.
-  occlusion = {enabled: false};
-  useFloat32 = true;
+  occlusion = {enabled: false, resolutionScale: 0.5};
+  usagePreference: XRDepthUsage[] = [];
+  dataFormatPreference: XRDepthDataFormat[] = ['float32', 'luminance-alpha'];
   depthTypeRequest: XRDepthType[] = ['raw'];
-  matchDepthView = true;
+  matchDepthView = false;
+  /** Whether to extract and upload CPU depth for all stereo views instead of only view 0. */
+  updateAllViews = false;
 
   constructor(options?: DeepReadonly<DeepPartial<DepthOptions>>) {
     deepMerge(this, options);

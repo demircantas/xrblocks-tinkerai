@@ -63,6 +63,7 @@ export class MeshSelectionController {
     this.isPinching = false;
     this.activePinchSource = null;
     this.previewVisible = false;
+    this.selectionPreviewObjects = new Set();
     this.selectionDirty = false;
     this.implicitKeepAll = true;
     this.totalVertexCount = 0;
@@ -108,7 +109,11 @@ export class MeshSelectionController {
     this.contentRoot = this.findContentRoot(model);
     this.buildMeshIndex();
     this.updateSculptBounds();
-    this.applySelections(selections);
+    // Restoring an asset is a read-only operation. In particular, do not
+    // publish a partially-restored (or temporarily unmatched) mask while the
+    // ModelViewer tree is being attached; that callback replaces the saved
+    // asset record and can erase its edits during Next/Previous navigation.
+    this.applySelections(selections, {emit: false});
     this.applyModelInteractionPolicy();
   }
 
@@ -139,6 +144,7 @@ export class MeshSelectionController {
   findContentRoot(model) {
     if (!model) return null;
     return (
+      model.getObjectByName?.('ModelViewerVisual') ||
       model.children.find((child) => child.type === 'Group' || child.type === 'Scene') ||
       model
     );
@@ -155,6 +161,11 @@ export class MeshSelectionController {
     const counters = new Map();
     this.contentRoot.traverse((node) => {
       if (!node.isMesh || !node.geometry?.attributes?.position) return;
+      // Kept-only render meshes are rebuilt from the saved mask and are not
+      // editable source geometry. Indexing them here on reattach duplicates
+      // vertices, assigns unstable node paths, and leaves brush metadata
+      // pointing at geometry that rebuildKeptOnlyView later disposes.
+      if (node.userData?.isDerivedKeptOnly || node.userData?.isModelViewerHelper) return;
       const positionAttr = node.geometry.attributes.position;
       const vertexCount = positionAttr.count;
       if (vertexCount <= 0) return;
@@ -282,7 +293,7 @@ export class MeshSelectionController {
     this.emitSelectionChanged();
   }
 
-  applySelections(selections = []) {
+  applySelections(selections = [], {emit = true} = {}) {
     for (const meta of this.meshMetaByNodePath.values()) {
       meta.selectionMask.fill(false);
       meta.selectedCount = 0;
@@ -291,7 +302,7 @@ export class MeshSelectionController {
     if (!selections.length) {
       this.implicitKeepAll = true;
       this.selectedVertexCount = this.totalVertexCount;
-      this.emitSelectionChanged();
+      if (emit) this.emitSelectionChanged();
       return;
     }
 
@@ -315,7 +326,7 @@ export class MeshSelectionController {
     if (this.selectedVertexCount >= this.totalVertexCount) {
       this.implicitKeepAll = true;
     }
-    this.emitSelectionChanged();
+    if (emit) this.emitSelectionChanged();
   }
 
   ensureExplicitKeepMask() {
@@ -454,19 +465,17 @@ export class MeshSelectionController {
   }
 
   clearSelectionPreview() {
-    for (const mesh of this.meshes) {
-      const children = [...mesh.children];
-      for (const child of children) {
-        if (!child.userData?.isSelectionPreview) continue;
-        mesh.remove(child);
-        child.geometry?.dispose?.();
-        child.material?.dispose?.();
-      }
+    for (const preview of this.selectionPreviewObjects) {
+      preview.parent?.remove(preview);
+      preview.geometry?.dispose?.();
+      preview.material?.dispose?.();
     }
+    this.selectionPreviewObjects.clear();
   }
 
   renderSelectionPreview() {
     this.clearSelectionPreview();
+    this.activeModel?.updateWorldMatrix(true, true);
 
     let totalPreviewed = 0;
     for (const meta of this.meshMetaByNodePath.values()) {
@@ -478,7 +487,14 @@ export class MeshSelectionController {
       for (let i = 0; i < meta.vertexCount; i++) {
         if (!showAll && !meta.selectionMask[i]) continue;
         const base = i * stride;
-        selectedLocal.push(pos[base], pos[base + 1], pos[base + 2]);
+        this._tmpLocalPoint.set(pos[base], pos[base + 1], pos[base + 2]);
+        meta.mesh.localToWorld(this._tmpLocalPoint);
+        this.activeModel.worldToLocal(this._tmpLocalPoint);
+        selectedLocal.push(
+          this._tmpLocalPoint.x,
+          this._tmpLocalPoint.y,
+          this._tmpLocalPoint.z
+        );
       }
       if (!selectedLocal.length) continue;
 
@@ -494,9 +510,14 @@ export class MeshSelectionController {
         depthWrite: false,
       });
       const previewPoints = new THREE.Points(previewGeom, previewMat);
-      previewPoints.userData.isSelectionPreview = true;
       this.disableReticleRaycast(previewPoints);
-      meta.mesh.add(previewPoints);
+      // Source meshes can be hidden by kept-only mode. Parent previews to the
+      // visible ModelViewer so retained vertices remain visible over derived
+      // geometry, without sharing source geometry/material resources.
+      previewPoints.userData.isSelectionPreview = true;
+      previewPoints.xb = {...previewPoints.xb, pointerEvents: 'none'};
+      this.activeModel.add(previewPoints);
+      this.selectionPreviewObjects.add(previewPoints);
       totalPreviewed += selectedLocal.length / 3;
     }
 
@@ -543,18 +564,18 @@ export class MeshSelectionController {
   }
 
   updateSculptMaterial() {
+    const color = this.paintMode === 'keep' ? 0x22c55e : 0xef4444;
+    // The idle brush preview has a separate material from the active stroke.
+    // Keep both in sync when the user switches between Keep and Drop.
+    this.idlePreviewMaterial?.color?.set(color);
     if (!this.sculptMesh) {
       return;
     }
     if (USE_DEBUG_SPHERE_BRUSH) {
-      this.sculptSphereMaterial?.color?.set(
-        this.paintMode === 'keep' ? 0x22c55e : 0xef4444
-      );
+      this.sculptSphereMaterial?.color?.set(color);
       return;
     }
-    this.sculptMesh.material.color.set(
-      this.paintMode === 'keep' ? 0x22c55e : 0xef4444
-    );
+    this.sculptMesh.material.color.set(color);
   }
 
   ensureDebugSphereResources() {
@@ -1008,24 +1029,24 @@ export class MeshSelectionController {
   onSelectStart(event) {
     if (!this.isDrawMode) return;
     this.isPinching = true;
-    this.activePinchSource = event.target;
+    this.activePinchSource = event.source.controller;
     this.strokeWorldPoints = [];
     this.visualStrokePoints = [];
     this.filteredStrokePoint = null;
     this.ensureSculptMesh();
-    this.sampleDrawFromSource(event.target, true);
+    this.sampleDrawFromSource(this.activePinchSource, true);
   }
 
   onSelecting(event) {
     if (!this.isDrawMode || !this.isPinching) return;
-    const source = event.target || this.activePinchSource;
+    const source = event.source.controller || this.activePinchSource;
     this.activePinchSource = source;
     this.sampleDrawFromSource(source);
   }
 
   onSelectEnd(event) {
     if (!this.isDrawMode) return;
-    if (!this.activePinchSource || event.target === this.activePinchSource) {
+    if (!this.activePinchSource || event.source.controller === this.activePinchSource) {
       this.isPinching = false;
       this.activePinchSource = null;
       this.filteredStrokePoint = null;

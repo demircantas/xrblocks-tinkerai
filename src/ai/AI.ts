@@ -1,23 +1,25 @@
 import type * as GoogleGenAITypes from '@google/genai';
 
 import {Script} from '../core/Script';
+import {isRunningInGeminiCanvas} from '../utils/EnvironmentUtils';
 import {getUrlParameter} from '../utils/utils';
 
 import {AIOptions, GeminiOptions, OpenAIOptions} from './AIOptions';
+import {getSessionApiKey, promptForApiKey} from './BrowserApiKeyPrompt';
 import {GeminiResponse} from './AITypes';
-import {Gemini} from './Gemini';
+import {Gemini, GeminiQueryInput} from './Gemini';
 import {OpenAI} from './OpenAI';
 
 export type ModelClass = Gemini | OpenAI;
 export type ModelOptions = GeminiOptions | OpenAIOptions;
 
 export type KeysJson = {
-  [key: string]:
-    | string
-    | {
-        apiKey?: string;
-      };
+  gemini?: {apiKey?: string};
+  openai?: {apiKey?: string};
 };
+
+type ApiKeySource = 'options' | 'url' | 'session' | 'keys.json' | 'none';
+type ResolvedApiKey = {key: string | null; source: ApiKeySource};
 
 const SUPPORTED_MODELS = {
   gemini: Gemini,
@@ -43,9 +45,10 @@ const SUPPORTED_MODELS = {
  * API Key Management Features:
  *
  * 1. Multiple Key Sources (Priority Order):
- *    - URL Parameter: ?key=\<api_key\>
- *    - keys.json file: Local configuration file
- *    - User Prompt: Interactive fallback
+ *    - Model option
+ *    - Generic and model-specific URL parameters
+ *    - Current-page memory
+ *    - keys.json file
  * 2. keys.json Support:
  *    - Structure: \{"gemini": \{"apiKey": "YOUR_KEY_HERE"\}\}
  *    - Automatically loads if present
@@ -69,7 +72,6 @@ export class AI extends Script {
       const response = await fetch('./keys.json');
       if (response.ok) {
         this.keysCache = (await response.json()) as KeysJson;
-        console.log('🔑 Loaded keys.json');
         return this.keysCache;
       }
     } catch {
@@ -105,10 +107,41 @@ export class AI extends Script {
     ModelClass: typeof Gemini | typeof OpenAI,
     modelOptions: ModelOptions
   ) {
-    const apiKey = await this.resolveApiKey(modelOptions);
-    if ((!apiKey || !this.isValidApiKey(apiKey)) && !this.hasApiKey()) {
-      console.error(`No valid API key found for ${this.options.model}`);
-      return;
+    const resolvedKey = await this.resolveApiKeyWithSource(modelOptions);
+    let apiKey = resolvedKey.key;
+    const keyBypassesPrompt =
+      resolvedKey.source === 'url' || resolvedKey.source === 'keys.json';
+    if (
+      this.options.promptForApiKey &&
+      !keyBypassesPrompt &&
+      !isRunningInGeminiCanvas()
+    ) {
+      apiKey = await promptForApiKey(this.options.model, apiKey);
+    }
+    if (!apiKey || !this.isValidApiKey(apiKey)) {
+      const hasGeminiLiveTokenProvider =
+        modelOptions instanceof GeminiOptions && !!modelOptions.tokenProvider;
+      // Initialize the model anyway so runtime key flows (e.g. a key prompt
+      // or host-injected credentials) can still succeed later.
+      if (isRunningInGeminiCanvas()) {
+        console.warn(
+          `No explicit API key found for ${this.options.model}. ` +
+            'Relying on Gemini Canvas host-injected credentials; if queries ' +
+            'fail, verify your Google login or report bugs on GitHub.'
+        );
+      } else if (hasGeminiLiveTokenProvider) {
+        console.warn(
+          'No API key found for Gemini queries or image generation. ' +
+            'Gemini Live will use tokenProvider; configure a key or server-side ' +
+            'proxy for non-Live requests.'
+        );
+      } else {
+        console.warn(
+          `No valid API key found for ${this.options.model}. ` +
+            'Provide one via AIOptions, the ?key= URL parameter, or ' +
+            'keys.json; queries will fail until a key is configured.'
+        );
+      }
     }
     modelOptions.apiKey = apiKey || '';
     this.model = new ModelClass(modelOptions as GeminiOptions & OpenAIOptions);
@@ -122,48 +155,46 @@ export class AI extends Script {
   }
 
   async resolveApiKey(modelOptions: ModelOptions): Promise<string | null> {
+    return (await this.resolveApiKeyWithSource(modelOptions)).key;
+  }
+
+  private async resolveApiKeyWithSource(
+    modelOptions: ModelOptions
+  ): Promise<ResolvedApiKey> {
     const modelName = this.options.model;
 
     // 1. Check options
     if (modelOptions.apiKey) {
-      return modelOptions.apiKey;
+      return {key: modelOptions.apiKey, source: 'options'};
     }
 
-    // 2. Check URL parameters for 'key'
-    const genericKey = getUrlParameter('key');
-    if (genericKey) {
-      return genericKey;
+    // 2. Check generic and model-specific URL parameters.
+    const urlKey = this.getUrlApiKey(modelOptions);
+    if (urlKey) return {key: urlKey, source: 'url'};
+
+    // 3. Check the current-page prototype key when the prompt opt-in owns it.
+    if (this.options.promptForApiKey) {
+      const sessionKey = getSessionApiKey(modelName);
+      if (sessionKey) return {key: sessionKey, source: 'session'};
     }
 
-    // 3. Check URL parameters for model-specific key
-    const modelKey = getUrlParameter(modelOptions.urlParam);
-    if (modelKey) return modelKey;
-
-    // Temporary fallback to geminiKey64 for teamfood.
-    const geminiKey64 = getUrlParameter('geminiKey64');
-    if (geminiKey64) {
-      return window.atob(geminiKey64);
-    }
-
-    // 3. Check keys.json file
+    // 4. Check keys.json file.
     const keysFromFile = await this.loadKeysFromFile();
     if (keysFromFile) {
-      const modelNameWithApiKeySuffix = modelName + `ApiKey`;
-      let keyFromFile: string | null | undefined = null;
-      if (typeof keysFromFile[modelName] === 'object') {
-        keyFromFile = keysFromFile[modelName]?.apiKey;
-      } else if (typeof keysFromFile[modelNameWithApiKeySuffix] === 'string') {
-        keyFromFile = keysFromFile[modelNameWithApiKeySuffix];
-      } else if (typeof keysFromFile[modelName] === 'string') {
-        keyFromFile = keysFromFile[modelName];
-      }
+      const keyFromFile = keysFromFile[modelName]?.apiKey;
       if (keyFromFile) {
-        console.log(`🔑 Using ${modelName} key from keys.json`);
-        return keyFromFile;
+        return {key: keyFromFile, source: 'keys.json'};
       }
     }
 
-    return null;
+    return {key: null, source: 'none'};
+  }
+
+  private getUrlApiKey(modelOptions: ModelOptions): string | null {
+    return (
+      getUrlParameter(this.options.globalUrlParams.key) ||
+      getUrlParameter(modelOptions.urlParam)
+    );
   }
 
   isValidApiKey(key: string) {
@@ -175,7 +206,7 @@ export class AI extends Script {
   }
 
   async query(
-    input: {prompt: string},
+    input: GeminiQueryInput | {prompt: string},
     tools?: never[]
   ): Promise<GeminiResponse | string | null> {
     if (!this.isAvailable()) {
@@ -183,9 +214,21 @@ export class AI extends Script {
         "AI is not available. Check if it's enabled and properly initialized."
       );
     }
+    if (this.model instanceof Gemini) {
+      return await this.model.query(input);
+    }
+    if (typeof input !== 'object' || input === null || !('prompt' in input)) {
+      throw new Error(
+        `${this.options.model} only supports {prompt: string} query inputs.`
+      );
+    }
     return await this.model!.query(input, tools);
   }
 
+  /**
+   * Concurrent starts share a connection. A start invalidated by stop or dispose
+   * rejects with AbortError when the provider returns, closing that late session.
+   */
   async startLiveSession(
     config: GoogleGenAITypes.LiveConnectConfig = {},
     model?: string
@@ -205,6 +248,10 @@ export class AI extends Script {
     }
   }
 
+  /**
+   * Invalidates pending live work and closes any established session. This does
+   * not wait for an in-flight provider connection to finish.
+   */
   async stopLiveSession() {
     if (!this.model) return;
     try {
@@ -212,6 +259,14 @@ export class AI extends Script {
     } catch (error) {
       console.error('❌ Error stopping Live session:', error);
     }
+  }
+
+  /** Closes live resources synchronously for the Script disposal contract. */
+  override dispose(): void {
+    if (this.model instanceof Gemini) {
+      this.model.dispose();
+    }
+    super.dispose();
   }
 
   async setLiveCallbacks(callbacks: GoogleGenAITypes.LiveCallbacks) {
@@ -246,19 +301,21 @@ export class AI extends Script {
     );
   }
 
-  /**
-   * In simulator mode, pop up a 2D UI to request Gemini key;
-   * In XR mode, show a 3D UI to instruct users to get an API key.
-   */
-  triggerKeyPopup() {}
-
   async generate(
     prompt: string | string[],
     type: 'image' = 'image',
     systemInstruction = 'Generate an image',
-    model = undefined
+    model?: string
   ) {
-    return this.model!.generate(prompt, type, systemInstruction, model);
+    if (!this.isAvailable()) {
+      throw new Error(
+        "AI is not available. Check if it's enabled and properly initialized."
+      );
+    }
+    if (this.model instanceof Gemini) {
+      return this.model.generate(prompt, type, systemInstruction, model);
+    }
+    throw new Error(`${this.options.model} does not support generate().`);
   }
 
   /**

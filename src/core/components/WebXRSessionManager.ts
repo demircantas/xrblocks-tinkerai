@@ -1,18 +1,27 @@
 import * as THREE from 'three';
 
+import {
+  isWebGPUBackendActive,
+  type WebGLOrWebGPURenderer,
+} from '../RendererTypes';
+
 // Event type definitions for clarity
 export enum WebXRSessionEventType {
   UNSUPPORTED = 'unsupported',
   READY = 'ready',
+  BEFORE_SESSION_START = 'beforesessionstart',
   SESSION_START = 'sessionstart',
   SESSION_END = 'sessionend',
+  SESSION_ERROR = 'sessionerror',
 }
 
 export type WebXRSessionManagerEventMap = THREE.Object3DEventMap & {
   [WebXRSessionEventType.UNSUPPORTED]: object;
   [WebXRSessionEventType.READY]: {sessionOptions: XRSessionInit};
+  [WebXRSessionEventType.BEFORE_SESSION_START]: {session: XRSession};
   [WebXRSessionEventType.SESSION_START]: {session: XRSession};
   [WebXRSessionEventType.SESSION_END]: object;
+  [WebXRSessionEventType.SESSION_ERROR]: {error: unknown};
 };
 
 /**
@@ -22,14 +31,16 @@ export type WebXRSessionManagerEventMap = THREE.Object3DEventMap & {
 export class WebXRSessionManager extends THREE.EventDispatcher<WebXRSessionManagerEventMap> {
   public currentSession?: XRSession;
   private sessionOptions?: XRSessionInit;
-  private onSessionEndedBound = this.onSessionEndedInternal.bind(this);
   private xrModeSupported?: boolean;
   private waitingForXRSession = false;
+  private disposed = false;
+  private disposalPromise?: Promise<void>;
 
   constructor(
-    private renderer: THREE.WebGLRenderer,
+    private renderer: WebGLOrWebGPURenderer,
     private sessionInit: XRSessionInit,
-    private mode: XRSessionMode
+    private mode: XRSessionMode,
+    private fallbackToVR = true
   ) {
     super(); // Initialize the EventDispatcher
   }
@@ -51,21 +62,31 @@ export class WebXRSessionManager extends THREE.EventDispatcher<WebXRSessionManag
     try {
       modeSupported =
         (await navigator.xr!.isSessionSupported(this.mode)) || false;
+      if (!modeSupported && this.canFallBackToVR()) {
+        modeSupported =
+          (await navigator.xr!.isSessionSupported('immersive-vr')) || false;
+        if (modeSupported) {
+          console.info(
+            'immersive-ar not supported; falling back to immersive-vr'
+          );
+          this.mode = 'immersive-vr';
+        }
+      }
     } catch (e) {
+      if (this.disposed) return;
       console.error('Error getting isSessionSupported', e);
       this.xrModeSupported = false;
       this.dispatchEvent({type: WebXRSessionEventType.UNSUPPORTED});
       return;
     }
 
+    if (this.disposed) return;
+
     if (modeSupported) {
       this.xrModeSupported = true;
       this.sessionOptions = {
         ...this.sessionInit,
-        optionalFeatures: [
-          'local-floor',
-          ...(this.sessionInit.optionalFeatures || []),
-        ],
+        optionalFeatures: this.sessionInit.optionalFeatures || [],
       };
 
       // Fire the 'ready' event with the sessionOptions in the data payload
@@ -77,7 +98,7 @@ export class WebXRSessionManager extends THREE.EventDispatcher<WebXRSessionManag
       // Automatically start session if 'offerSession' is available
       if (navigator.xr!.offerSession !== undefined) {
         navigator.xr!.offerSession!(this.mode, this.sessionOptions)
-          .then(this.onSessionStartedInternal.bind(this))
+          .then(this.onSessionStartedInternal)
           .catch((err) => {
             console.warn(err);
           });
@@ -90,10 +111,27 @@ export class WebXRSessionManager extends THREE.EventDispatcher<WebXRSessionManag
   }
 
   /**
-   * Ends the WebXR session.
+   * Whether an unsupported immersive-ar request can use immersive-vr instead.
+   * A VR session may not grant camera access or depth sensing, so apps that
+   * require either keep the unsupported path.
+   */
+  private canFallBackToVR() {
+    const required = this.sessionInit.requiredFeatures ?? [];
+    return (
+      this.fallbackToVR &&
+      this.mode === 'immersive-ar' &&
+      !required.includes('camera-access') &&
+      !required.includes('depth-sensing')
+    );
+  }
+
+  /**
+   * Requests and initializes a WebXR session.
    */
   public startSession() {
-    if (this.xrModeSupported === undefined) {
+    if (this.disposed) {
+      throw new Error('WebXRSessionManager has been disposed');
+    } else if (this.xrModeSupported === undefined) {
       throw new Error('Initialize not yet complete');
     } else if (!this.xrModeSupported) {
       throw new Error('WebXR not supported');
@@ -105,21 +143,42 @@ export class WebXRSessionManager extends THREE.EventDispatcher<WebXRSessionManag
     this.waitingForXRSession = true;
     navigator
       .xr!.requestSession(this.mode, this.sessionOptions)
+      .then(this.onSessionStartedInternal)
       .finally(() => {
         this.waitingForXRSession = false;
       })
-      .then(this.onSessionStartedInternal.bind(this));
+      .catch((err) => {
+        console.error(
+          'Error requesting session',
+          err,
+          'mode:',
+          this.mode,
+          'sesionOptions:',
+          this.sessionOptions
+        );
+        if (!this.disposed) {
+          this.dispatchEvent({
+            type: WebXRSessionEventType.SESSION_ERROR,
+            error: err,
+          });
+        }
+      });
   }
 
   /**
    * Ends the WebXR session.
    */
-  public endSession() {
-    if (!this.currentSession) {
+  public async endSession(): Promise<void> {
+    const session = this.currentSession;
+    if (!session) {
       throw new Error('No session to end');
     }
-    this.currentSession.end();
-    this.currentSession = undefined;
+    try {
+      await session.end();
+    } finally {
+      session.removeEventListener('end', this.onSessionEndedInternal);
+      if (this.currentSession === session) this.currentSession = undefined;
+    }
   }
 
   /**
@@ -130,10 +189,58 @@ export class WebXRSessionManager extends THREE.EventDispatcher<WebXRSessionManag
     return this.xrModeSupported;
   }
 
+  public getSessionOptions() {
+    return this.sessionOptions;
+  }
+
   /** Internal callback for when a session successfully starts. */
-  private async onSessionStartedInternal(session: XRSession) {
-    session.addEventListener('end', this.onSessionEndedBound);
-    await this.renderer.xr.setSession(session);
+  private onSessionStartedInternal = async (session: XRSession) => {
+    if (this.disposed) {
+      await session.end();
+      return;
+    }
+    session.addEventListener('end', this.onSessionEndedInternal);
+    try {
+      this.dispatchEvent({
+        type: WebXRSessionEventType.BEFORE_SESSION_START,
+        session: session,
+      });
+      if (this.disposed) {
+        session.removeEventListener('end', this.onSessionEndedInternal);
+        await session.end();
+        return;
+      }
+      await this.renderer.xr.setSession(session);
+    } catch (error) {
+      const sessionWithFeatures = session as XRSession & {
+        enabledFeatures?: string[];
+      };
+      if (
+        isWebGPUBackendActive(this.renderer) &&
+        !sessionWithFeatures.enabledFeatures?.includes('webgpu')
+      ) {
+        console.error(
+          'WebXR session did not grant the "webgpu" feature even though XRGPUBinding was present. ' +
+            'In Chrome on Android XR, enable both chrome://flags/#webxr-webgpu-binding and ' +
+            'chrome://flags/#webxr-projection-layers, or launch with ?forceWebGL=true to use the WebGL2 fallback.'
+        );
+      }
+      session.removeEventListener('end', this.onSessionEndedInternal);
+      try {
+        await session.end();
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [error, cleanupError],
+          'XR renderer setup failed and the session could not be closed.'
+        );
+      }
+      throw error;
+    }
+    if (this.disposed) {
+      session.removeEventListener('end', this.onSessionEndedInternal);
+      await session.end();
+      return;
+    }
     this.currentSession = session;
 
     // Fire the 'sessionstart' event with the session in the data payload
@@ -141,14 +248,24 @@ export class WebXRSessionManager extends THREE.EventDispatcher<WebXRSessionManag
       type: WebXRSessionEventType.SESSION_START,
       session: session,
     });
-  }
+  };
 
   /** Internal callback for when the session ends. */
-  private onSessionEndedInternal(/*event*/) {
-    // Fire the 'sessionend' event
-    this.dispatchEvent({type: WebXRSessionEventType.SESSION_END});
-
-    this.currentSession?.removeEventListener('end', this.onSessionEndedBound);
+  private onSessionEndedInternal = () => {
+    const session = this.currentSession;
+    session?.removeEventListener('end', this.onSessionEndedInternal);
     this.currentSession = undefined;
+    if (!this.disposed) {
+      this.dispatchEvent({type: WebXRSessionEventType.SESSION_END});
+    }
+  };
+
+  dispose(): Promise<void> {
+    if (this.disposalPromise) return this.disposalPromise;
+    this.disposed = true;
+    this.disposalPromise = this.currentSession
+      ? this.endSession()
+      : Promise.resolve();
+    return this.disposalPromise;
   }
 }

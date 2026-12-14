@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
 import * as xb from 'xrblocks';
 import {Keyboard} from 'xrblocks/addons/virtualkeyboard/Keyboard.js';
+import {WorkspaceCard} from './WorkspaceUI.js';
 
 import {Sam3dApiClient} from './Sam3dApiClient.js';
 import {MeshSelectionController} from './MeshSelectionController.js';
@@ -208,6 +209,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.activeAssetId = null;
     this.selectionController = null;
     this.transformGizmoController = null;
+    this.uiInteractionControllers = new Set();
     this.rockGestureRecallController = null;
     this.isSelectionMode = false;
     this.environmentTarget = null;
@@ -231,8 +233,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   init() {
-    xb.core.input.addReticles();
-    xb.showReticleOnDepthMesh?.(false);
     this.setupEnvironmentLighting();
     this.addLights();
     this.createWorkspaceUI();
@@ -316,7 +316,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   createWorkspaceUI() {
-    this.mainPanel = new xb.SpatialPanel({
+    this.mainPanel = new WorkspaceCard({
       width: 0.62,
       height: 0.92,
       backgroundColor: '#1f2937EE',
@@ -537,7 +537,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.mainPanel.updateLayouts();
 
-    this.selectionPanel = new xb.SpatialPanel({
+    this.selectionPanel = new WorkspaceCard({
       width: 0.48,
       height: 0.54,
       backgroundColor: '#111827EE',
@@ -629,7 +629,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.selectionPanel.updateLayouts();
 
-    this.transformPanel = new xb.SpatialPanel({
+    this.transformPanel = new WorkspaceCard({
       width: 0.44,
       height: 0.62,
       backgroundColor: '#0f172aEE',
@@ -813,7 +813,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.transformPanel.updateLayouts();
 
-    this.libraryPanel = new xb.SpatialPanel({
+    this.libraryPanel = new WorkspaceCard({
       width: 0.48,
       height: 0.98,
       backgroundColor: '#172554EE',
@@ -1027,7 +1027,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.workspaceComposeButton.onTriggered = () => this.composeSelectedWorkspaceCatalogItem();
     this.libraryPanel.updateLayouts();
 
-    this.userFlowPanel = new xb.SpatialPanel({
+    this.userFlowPanel = new WorkspaceCard({
       width: 0.54,
       height: 0.94,
       backgroundColor: '#111827EE',
@@ -1265,7 +1265,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
         panel.draggable = false;
         this.setPanelInteractionEnabled(panel, false);
       }
-      xb.user?.selectedObjectsForController?.delete?.(controller);
       return;
     }
 
@@ -1347,7 +1346,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const suppressionController = this.findTransformGizmoSuppressionController();
     if (suppressionController) {
       this.setWorkspaceUiSuppressed(true, suppressionController);
-      xb.user?.selectedObjectsForController?.delete?.(suppressionController);
       return;
     }
 
@@ -1439,7 +1437,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   syncCurrentPromptToUi() {
     this.workspaceState.prompt = this.currentPrompt;
     if (this.promptKeyboard) {
-      this.promptKeyboard.setText(this.currentPrompt);
+      this.promptKeyboard.setValue(this.currentPrompt);
     }
     this.refreshPromptText();
   }
@@ -2270,22 +2268,31 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   createPromptKeyboard() {
     this.promptKeyboard = new Keyboard();
-    this.add(this.promptKeyboard);
+    this.promptKeyboardCard = new xb.UICard({
+      size: {width: 0.72, height: 0.42},
+      pixelSize: 0.001,
+      appearance: 'surface',
+      manipulation: true,
+    });
+    this.promptKeyboardCard.add(this.promptKeyboard);
+    this.add(this.promptKeyboardCard);
     this.promptKeyboard.userData.isWorkspaceUiRoot = true;
-    this.promptKeyboard.visible = false;
-    this.promptKeyboard.position.set(0, -0.42, 0.1);
-    this.captureInitialUiTransform('promptKeyboard', this.promptKeyboard);
-    this.promptKeyboard.setText(this.currentPrompt);
+    this.promptKeyboard.open = false;
+    this.promptKeyboardCard.visible = false;
+    this.promptKeyboardCard.position.set(0, -0.42, 0.1);
+    this.promptKeyboardCard.userData.isWorkspaceUiRoot = true;
+    this.captureInitialUiTransform('promptKeyboard', this.promptKeyboardCard);
+    this.promptKeyboard.setValue(this.currentPrompt);
     this.setPromptKeyboardInteractionEnabled(false);
 
-    this.promptKeyboard.onTextChanged = (text) => {
+    this.promptKeyboard.onValueChange = (text) => {
       this.currentPrompt = text || '';
       this.workspaceState.prompt = this.currentPrompt;
       this.refreshPromptText();
       this.setStatus('Editing prompt manually...');
     };
 
-    this.promptKeyboard.onEnterPressed = (text) => {
+    this.promptKeyboard.onSubmit = (text) => {
       this.currentPrompt = text || this.currentPrompt;
       this.workspaceState.prompt = this.currentPrompt;
       this.refreshPromptText();
@@ -2296,7 +2303,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   setPromptKeyboardInteractionEnabled(enabled) {
     if (!this.promptKeyboard) return;
     this.promptKeyboard.traverse((node) => {
-      node.ignoreReticleRaycast = !enabled;
+      if ('pointerEvents' in node) node.pointerEvents = enabled ? 'auto' : 'none';
     });
   }
 
@@ -2323,7 +2330,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   findFirstValidUiIntersection(controller) {
-    const intersections = xb.core.input.intersectionsForController?.get(controller) || [];
+    const controllerId = xb.user.controllers.indexOf(controller);
+    const intersection = controllerId >= 0 ? xb.user.getRayIntersection(controllerId) : null;
+    const intersections = intersection ? [intersection] : [];
     return intersections.find((intersection) => {
       const target = intersection?.object;
       return this.isUiTargetObject(target) && this.isValidReticleTargetObject(target);
@@ -2460,7 +2469,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.currentPrompt = combinedPrompt || this.currentPrompt;
       this.workspaceState.prompt = this.currentPrompt;
       if (this.promptKeyboard) {
-        this.promptKeyboard.setText(this.currentPrompt);
+        this.promptKeyboard.setValue(this.currentPrompt);
       }
       this.refreshPromptText();
       if (isFinal) {
@@ -2843,8 +2852,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     this.isPromptEditorOpen = true;
-    this.promptKeyboard.setText(this.currentPrompt || '');
-    this.promptKeyboard.visible = true;
+    this.promptKeyboard.setValue(this.currentPrompt || '');
+    this.promptKeyboard.open = true;
+    this.promptKeyboardCard.visible = true;
     this.setPromptKeyboardInteractionEnabled(true);
     this.setStatus('Prompt editor open. Type on the XR keyboard and press Enter.');
   }
@@ -2852,7 +2862,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
   hidePromptEditor(statusText = 'Prompt editor closed.') {
     if (!this.promptKeyboard) return;
     this.isPromptEditorOpen = false;
-    this.promptKeyboard.visible = false;
+    this.promptKeyboard.open = false;
+    this.promptKeyboardCard.visible = false;
     this.setPromptKeyboardInteractionEnabled(false);
     this.setStatus(statusText);
   }
@@ -2861,7 +2872,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.currentPrompt = DEFAULT_PROMPT;
     this.workspaceState.prompt = this.currentPrompt;
     if (this.promptKeyboard) {
-      this.promptKeyboard.setText(this.currentPrompt);
+      this.promptKeyboard.setValue(this.currentPrompt);
     }
     this.refreshPromptText();
     this.setStatus('Default prompt restored.');
@@ -2876,7 +2887,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.currentPrompt = this.currentPrompt.slice(0, -1);
     this.workspaceState.prompt = this.currentPrompt;
     if (this.promptKeyboard) {
-      this.promptKeyboard.setText(this.currentPrompt);
+      this.promptKeyboard.setValue(this.currentPrompt);
     }
     this.refreshPromptText();
     this.setStatus('Removed the last prompt character.');
@@ -3307,6 +3318,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   setActiveAsset(assetId) {
+    // Next/Previous wraps when there is one asset. Reattaching the same model
+    // tears down the active brush and its preview without changing targets.
+    if (assetId === this.activeAssetId && this.selectionController?.hasTarget()) {
+      this.syncTransformGizmo();
+      this.refreshPromptText();
+      this.updateTransformUi();
+      return;
+    }
     this.activeAssetId = assetId;
     this.syncSelectionController();
     this.syncTransformGizmo();
@@ -3433,6 +3452,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   findModelContentRoot(model) {
     if (!model) return null;
     return model.gltfMesh?.scene ||
+      model.getObjectByName?.('ModelViewerVisual') ||
       model.children.find((child) => child.type === 'Group' || child.type === 'Scene') ||
       model;
   }
@@ -3718,6 +3738,13 @@ export class Sam3dWorkspaceScene extends xb.Script {
         model: activeModel,
         selections: activeAssetRecord.selections || [],
       });
+      // Rebuild only the rendered kept-geometry from persisted state. The
+      // selection controller restores its mask silently to avoid replacing
+      // stored edits during attach.
+      if (activeAssetRecord.viewMode === 'kept-only') {
+        this.rebuildKeptOnlyView(activeAssetId);
+        this.applyAssetViewMode(activeAssetId);
+      }
       this.selectionController.setDrawMode(this.isSelectionMode);
     } else {
       this.selectionController.detach();
@@ -3748,22 +3775,28 @@ export class Sam3dWorkspaceScene extends xb.Script {
     for (const [assetId, previewModel] of this.assetPreviewModels.entries()) {
       const enableModelViewerInteraction =
         allowTransientModelViewerTransforms && previewModel === activePreviewModel;
-      previewModel.draggable = enableModelViewerInteraction;
-      previewModel.rotatable = enableModelViewerInteraction;
-      previewModel.scalable = enableModelViewerInteraction;
+      previewModel.manipulation = enableModelViewerInteraction;
+      previewModel.xb = {
+        ...previewModel.xb,
+        pointerEvents: enableModelViewerInteraction ? 'auto' : 'none',
+      };
       previewModel.traverse((node) => {
         const hiddenFromView = node.visible === false;
         const isDerivedKeptOnly = !!node.userData?.isDerivedKeptOnly;
         const isExplicitDragHandle = !!node.draggingMode;
-        node.ignoreReticleRaycast =
-          !enableModelViewerInteraction ||
-          (hiddenFromView && !isExplicitDragHandle) ||
-          isDerivedKeptOnly;
+        node.xb = {
+          ...node.xb,
+          pointerEvents: enableModelViewerInteraction &&
+            (!hiddenFromView || isExplicitDragHandle) &&
+            !isDerivedKeptOnly
+            ? 'auto'
+            : 'none',
+        };
       });
 
       const authoredRoot = this.getAssetRoot(assetId);
       if (authoredRoot) {
-        authoredRoot.ignoreReticleRaycast = true;
+        authoredRoot.xb = {...authoredRoot.xb, pointerEvents: 'none'};
       }
     }
 
@@ -4611,28 +4644,15 @@ export class Sam3dWorkspaceScene extends xb.Script {
     authoredRoot.name = `AssetRoot-${assetRecord.assetId}`;
     authoredRoot.userData.assetId = assetRecord.assetId;
     authoredRoot.userData.isAuthoredAssetRoot = true;
-    authoredRoot.ignoreReticleRaycast = true;
+    authoredRoot.xb = {...authoredRoot.xb, pointerEvents: 'none'};
     this.add(authoredRoot);
 
-    const previewModel = new xb.ModelViewer({});
+    const previewModel = new xb.ModelViewer({manipulation: false});
     previewModel.userData.assetId = assetRecord.assetId;
     previewModel.userData.isAssetPreviewModel = true;
     authoredRoot.add(previewModel);
 
-    const {path, model: modelName} = this.splitAssetUrl(assetRecord.glbUrl);
-    await previewModel.loadGLTFModel({
-      data: {
-        path,
-        model: modelName,
-        scale: {x: 1.0, y: 1.0, z: 1.0},
-        verticallyAlignObject: false,
-        horizontallyAlignObject: false,
-      },
-      setupRaycastCylinder: true,
-      setupRaycastBox: false,
-      setupPlatform: false,
-      renderer: xb.core.renderer,
-    });
+    await previewModel.load(assetRecord.glbUrl);
     this.markModelViewerHelperNodes(previewModel);
 
     const transformMatrix = normalizeTransformMatrix(assetRecord);
@@ -4791,7 +4811,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.refreshPromptText();
     this.refreshWorkspaceStatusText();
     if (this.promptKeyboard) {
-      this.promptKeyboard.setText(this.currentPrompt);
+      this.promptKeyboard.setValue(this.currentPrompt);
     }
 
     this.lastScreenshotDataUrl = this.workspaceState.lastScreenshotDataUrl;
@@ -4870,7 +4890,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.workspaceState = this.createEmptyWorkspaceState();
     this.workspaceState.assets = [];
     if (this.promptKeyboard) {
-      this.promptKeyboard.setText(this.currentPrompt);
+      this.promptKeyboard.setValue(this.currentPrompt);
       this.hidePromptEditor('Workspace reset.');
     }
     this.updateMicDiagnostics();
@@ -4885,7 +4905,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.restoreInitialUiTransform('transformPanel', this.transformPanel);
     this.restoreInitialUiTransform('libraryPanel', this.libraryPanel);
     this.restoreInitialUiTransform('userFlowPanel', this.userFlowPanel);
-    this.restoreInitialUiTransform('promptKeyboard', this.promptKeyboard);
+    this.restoreInitialUiTransform('promptKeyboard', this.promptKeyboardCard);
   }
 
   restoreUiAfterXrSessionChange(statusText = null) {
@@ -4904,7 +4924,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.syncSelectionController();
     this.syncTransformGizmo();
     if (this.promptKeyboard) {
-      this.promptKeyboard.setText(this.currentPrompt);
+      this.promptKeyboard.setValue(this.currentPrompt);
     }
     this.setPromptKeyboardInteractionEnabled(this.isPromptEditorOpen);
     this.updateUserFlowUi();
@@ -4922,6 +4942,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   onSelectStart(event) {
+    const controller = event.source.controller;
+    if (this.isUiTargetObject(event.target)) {
+      this.uiInteractionControllers.add(controller);
+      return;
+    }
     if (this.transformGizmoController?.onSelectStart(event)) {
       return;
     }
@@ -4929,6 +4954,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   onSelecting(event) {
+    if (this.uiInteractionControllers.has(event.source.controller)) {
+      return;
+    }
     if (this.transformGizmoController?.onSelecting(event)) {
       return;
     }
@@ -4936,6 +4964,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   onSelectEnd(event) {
+    if (this.uiInteractionControllers.delete(event.source.controller)) {
+      return;
+    }
     if (this.transformGizmoController?.onSelectEnd(event)) {
       return;
     }

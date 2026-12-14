@@ -1,5 +1,10 @@
 import * as THREE from 'three';
 
+import {
+  assertWebGLRenderer,
+  type WebGLOrWebGPURenderer,
+} from '../core/RendererTypes';
+
 import {DepthOptions} from './DepthOptions';
 
 export class DepthTextures {
@@ -7,19 +12,21 @@ export class DepthTextures {
   private uint8Arrays: Uint8Array[] = [];
   private dataTextures: THREE.DataTexture[] = [];
   private nativeTextures: THREE.ExternalTexture[] = [];
+  private renderer?: THREE.WebGLRenderer;
   public depthData: XRCPUDepthInformation[] = [];
 
   constructor(private options: DepthOptions) {}
 
   private createDataDepthTextures(
     depthData: XRCPUDepthInformation,
-    viewId: number
+    viewId: number,
+    depthDataFormat: XRDepthDataFormat
   ) {
     if (this.dataTextures[viewId]) {
       this.dataTextures[viewId].dispose();
     }
-    if (this.options.useFloat32) {
-      const typedArray = new Float32Array(depthData.width * depthData.height);
+    if (depthDataFormat === 'float32') {
+      const typedArray = new Float32Array(depthData.data);
       const format = THREE.RedFormat;
       const type = THREE.FloatType;
       this.float32Arrays[viewId] = typedArray;
@@ -31,7 +38,7 @@ export class DepthTextures {
         type
       );
     } else {
-      const typedArray = new Uint8Array(depthData.width * depthData.height * 2);
+      const typedArray = new Uint8Array(depthData.data);
       const format = THREE.RGFormat;
       const type = THREE.UnsignedByteType;
       this.uint8Arrays[viewId] = typedArray;
@@ -45,18 +52,25 @@ export class DepthTextures {
     }
   }
 
-  updateData(depthData: XRCPUDepthInformation, viewId: number) {
+  updateData(
+    depthData: XRCPUDepthInformation,
+    viewId: number,
+    depthDataFormat: XRDepthDataFormat
+  ) {
     if (
       this.dataTextures.length < viewId + 1 ||
       this.dataTextures[viewId].image.width !== depthData.width ||
       this.dataTextures[viewId].image.height !== depthData.height
     ) {
-      this.createDataDepthTextures(depthData, viewId);
-    }
-    if (this.options.useFloat32) {
-      this.float32Arrays[viewId].set(new Float32Array(depthData.data));
+      this.createDataDepthTextures(depthData, viewId, depthDataFormat);
+    } else if (depthDataFormat === 'float32') {
+      const view = new Float32Array(depthData.data);
+      this.float32Arrays[viewId] = view;
+      this.dataTextures[viewId].image.data = view;
     } else {
-      this.uint8Arrays[viewId].set(new Uint8Array(depthData.data));
+      const view = new Uint8Array(depthData.data);
+      this.uint8Arrays[viewId] = view;
+      this.dataTextures[viewId].image.data = view;
     }
     this.dataTextures[viewId].needsUpdate = true;
     this.depthData[viewId] = depthData;
@@ -64,10 +78,12 @@ export class DepthTextures {
 
   updateNativeTexture(
     depthData: XRWebGLDepthInformation,
-    renderer: THREE.WebGLRenderer,
+    renderer: WebGLOrWebGPURenderer,
     viewId: number
   ) {
-    if (this.dataTextures.length < viewId + 1) {
+    assertWebGLRenderer(renderer, 'DepthTextures.updateNativeTexture');
+    this.renderer = renderer;
+    if (this.nativeTextures.length < viewId + 1) {
       this.nativeTextures[viewId] = new THREE.ExternalTexture(
         depthData.texture
       );
@@ -91,5 +107,26 @@ export class DepthTextures {
     }
 
     return this.nativeTextures[viewId];
+  }
+
+  dispose() {
+    let firstError: unknown;
+    for (const texture of this.dataTextures.splice(0)) {
+      try {
+        texture.dispose();
+      } catch (error: unknown) {
+        firstError ??= error;
+      }
+    }
+    for (const texture of this.nativeTextures.splice(0)) {
+      // WebXR owns the native handle; only release our wrapper and metadata.
+      texture.sourceTexture = null;
+      this.renderer?.properties.remove(texture);
+    }
+    this.renderer = undefined;
+    this.float32Arrays.length = 0;
+    this.uint8Arrays.length = 0;
+    this.depthData.length = 0;
+    if (firstError !== undefined) throw firstError;
   }
 }

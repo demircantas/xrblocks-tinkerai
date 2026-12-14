@@ -114,10 +114,11 @@ export class TransformGizmoController {
 
   onSelectStart(event) {
     if (!this.enabled || !this.target) return false;
-    const hit = this.findHandleHit(event.target);
+    const controller = event.source.controller;
+    const hit = this.findHandleHit(event, controller);
     if (!hit) return false;
 
-    const interaction = this.beginInteraction(hit, event.target);
+    const interaction = this.beginInteraction(hit, controller);
     if (!interaction) return false;
 
     this.activeInteraction = interaction;
@@ -128,14 +129,15 @@ export class TransformGizmoController {
 
   onSelecting(event) {
     if (!this.activeInteraction) return false;
-    if (event.target !== this.activeInteraction.controller) return true;
-    this.updateInteraction(this.activeInteraction, event.target);
+    const controller = event.source.controller;
+    if (controller !== this.activeInteraction.controller) return true;
+    this.updateInteraction(this.activeInteraction, controller);
     return true;
   }
 
   onSelectEnd(event) {
     if (!this.activeInteraction) return false;
-    if (event.target !== this.activeInteraction.controller) return false;
+    if (event.source.controller !== this.activeInteraction.controller) return false;
     const handle = this.activeInteraction.handle;
     this.stopInteraction();
     this.setHandleActive(handle, false);
@@ -299,12 +301,12 @@ export class TransformGizmoController {
       target;
   }
 
-  findHandleHit(controller) {
-    if (xb.core.renderer?.xr?.isPresenting) {
-      return this.findHandleByProximity(controller);
-    }
-
-    const intersections = xb.core.input?.intersectionsForController?.get(controller) || [];
+  findHandleHit(event, controller) {
+    const controllerId = xb.user.controllers.indexOf(controller);
+    const intersection = event.intersection || (controllerId >= 0
+      ? xb.user.getRayIntersection(controllerId)
+      : null);
+    const intersections = intersection ? [intersection] : [];
     for (const intersection of intersections) {
       let current = intersection.object;
       while (current) {

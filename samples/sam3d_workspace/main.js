@@ -1,5 +1,3 @@
-import 'xrblocks/addons/simulator/SimulatorAddons.js';
-
 import * as xb from 'xrblocks';
 
 import {Sam3dWorkspaceScene} from './Sam3dWorkspaceScene.js';

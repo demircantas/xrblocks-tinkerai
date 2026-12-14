@@ -17,6 +17,13 @@ export class SpeechSynthesizer extends Script {
   private speechCategory = 'speech';
   private options!: SpeechSynthesizerOptions;
 
+  /**
+   * Optional callback invoked on each word boundary while speaking, with the
+   * character index into the spoken text. Lets callers sync visuals (e.g.
+   * gestures) to the actual spoken words.
+   */
+  onBoundaryCallback?: (charIndex: number) => void;
+
   constructor(
     private categoryVolumes: CategoryVolumes,
     private onStartCallback = () => {},
@@ -30,7 +37,7 @@ export class SpeechSynthesizer extends Script {
     } else {
       this.loadVoices();
       if (this.synth.onvoiceschanged !== undefined) {
-        this.synth.onvoiceschanged = this.loadVoices.bind(this);
+        this.synth.onvoiceschanged = this.loadVoices;
       }
     }
     if (!this.categoryVolumes && this.synth) {
@@ -47,7 +54,7 @@ export class SpeechSynthesizer extends Script {
     }
   }
 
-  loadVoices() {
+  loadVoices = () => {
     if (!this.synth) return;
     this.voices = this.synth.getVoices();
     if (this.debug) {
@@ -67,7 +74,7 @@ export class SpeechSynthesizer extends Script {
     } else {
       console.warn('SpeechSynthesizer: No suitable default voice found.');
     }
-  }
+  };
 
   setVolume(level: number) {
     this.specificVolume = THREE.MathUtils.clamp(level, 0.0, 1.0);
@@ -178,6 +185,11 @@ export class SpeechSynthesizer extends Script {
       console.log(
         `SpeechSynthesizer: Setting utterance volume to ${effectiveVolume}`
       );
+
+      if (this.onBoundaryCallback) {
+        utterance.onboundary = (event) =>
+          this.onBoundaryCallback?.(event.charIndex);
+      }
 
       this.synth.speak(utterance);
     });

@@ -10,7 +10,7 @@ export const NUM_HANDS = 2;
 export const HAND_JOINT_COUNT = 25;
 
 /**
- * The pairs of joints as an adjcent list.
+ * The pairs of joints as an adjacent list.
  */
 export const HAND_JOINT_IDX_CONNECTION_MAP = [
   [1, 2],
@@ -35,7 +35,7 @@ export const HAND_JOINT_IDX_CONNECTION_MAP = [
 ];
 
 /**
- * The pairs of bones' ids per angle as an adjcent list.
+ * The pairs of bones' ids per angle as an adjacent list.
  */
 // clang-format off
 export const HAND_BONE_IDX_CONNECTION_MAP = [
@@ -83,11 +83,6 @@ export const RIGHT_VIEW_ONLY_LAYER = 2;
  */
 export const OCCLUDABLE_ITEMS_LAYER = 3;
 
-/**
- * Layer used for rendering overlaid UI text. Currently only used for LabelView.
- */
-export const UI_OVERLAY_LAYER = 4;
-
 // --- Camera ---
 
 /**
@@ -103,4 +98,4 @@ export const DEFAULT_DEVICE_CAMERA_WIDTH = 1280;
 export const DEFAULT_DEVICE_CAMERA_HEIGHT = 720;
 
 export const XR_BLOCKS_ASSETS_PATH =
-  'https://cdn.jsdelivr.net/gh/xrblocks/assets@a500427f2dfc12312df1a75860460244bab3a146/';
+  'https://cdn.jsdelivr.net/gh/xrblocks/assets@5582bd1b2d1a4e19f7ee7093b63a5ee328e974ac/';

@@ -1,11 +1,16 @@
 import * as THREE from 'three';
 import {Pass} from 'three/addons/postprocessing/Pass.js';
 
+import {
+  assertWebGLRenderer,
+  type WebGLOrWebGPURenderer,
+} from '../RendererTypes';
+
 export class XRPass extends Pass {
   render(
-    _renderer: THREE.WebGLRenderer,
-    _writeBuffer: THREE.WebGLRenderTarget,
-    _readBuffer: THREE.WebGLRenderTarget,
+    _renderer: WebGLOrWebGPURenderer,
+    _writeBuffer: THREE.RenderTarget,
+    _readBuffer: THREE.RenderTarget,
     _deltaTime: number,
     _maskActive: boolean,
     _viewId: number = 0
@@ -20,14 +25,18 @@ export class XRPass extends Pass {
  */
 export class XREffects {
   passes: XRPass[] = [];
-  renderTargets: THREE.WebGLRenderTarget[] = [];
+  renderTargets: THREE.RenderTarget[] = [];
   dimensions = new THREE.Vector2();
 
   constructor(
-    private renderer: THREE.WebGLRenderer,
+    private renderer: WebGLOrWebGPURenderer,
     private scene: THREE.Scene,
     private timer: THREE.Timer
   ) {}
+
+  private setRenderTarget(target: THREE.RenderTarget | null) {
+    this.renderer.setRenderTarget(target as THREE.WebGLRenderTarget | null);
+  }
 
   /**
    * Adds a pass to the effect pipeline.
@@ -55,9 +64,18 @@ export class XREffects {
         this.renderTargets[i]?.depthTexture?.dispose();
         this.renderTargets[i]?.dispose();
         this.renderTargets[i] = defaultTarget.clone();
+        const hasStencil = this.renderTargets[i].stencilBuffer;
         this.renderTargets[i].depthTexture = new THREE.DepthTexture(
           dimensions.x,
-          dimensions.y
+          dimensions.y,
+          hasStencil ? THREE.UnsignedInt248Type : THREE.UnsignedIntType,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          hasStencil ? THREE.DepthStencilFormat : THREE.DepthFormat
         );
       }
     }
@@ -70,7 +88,7 @@ export class XREffects {
   /**
    * Renders the XR effects.
    */
-  render() {
+  render(camera: THREE.Camera) {
     this.renderer.getDrawingBufferSize(this.dimensions);
     this.setupRenderTargets(this.dimensions);
     this.renderer.xr.cameraAutoUpdate = false;
@@ -81,42 +99,52 @@ export class XREffects {
     if (this.renderer.xr.isPresenting) {
       this.renderXr();
     } else {
-      this.renderSimulator();
+      this.renderSimulator(camera);
     }
   }
 
   private renderXr() {
+    assertWebGLRenderer(this.renderer, 'XREffects.renderXr');
     const defaultTarget = this.renderer.getRenderTarget()!;
     const renderer = this.renderer;
     const xrEnabled = renderer.xr.enabled;
     const xrIsPresenting = renderer.xr.isPresenting;
+    const prevAutoClearColor = renderer.autoClearColor;
     const renderTargets = this.renderTargets;
-    const viewport = new THREE.Vector4();
-    renderer.getViewport(viewport);
     renderer.xr.cameraAutoUpdate = false;
     renderer.xr.enabled = false;
     const deltaTime = this.timer.getDelta();
-    if (renderer.xr.getCamera().cameras.length == 2) {
-      for (let camIndex = 0; camIndex < 2; ++camIndex) {
-        const cam = renderer.xr.getCamera().cameras[camIndex];
-        renderer.setViewport(cam.viewport);
-        renderer.setRenderTarget(renderTargets[camIndex]);
-        renderer.clear();
-        renderer.xr.isPresenting = true;
-        renderer.render(this.scene, cam);
+    const numCameras = renderer.xr.getCamera().cameras.length;
+    if (numCameras > 0) {
+      const prevMatrixWorldAutoUpdate = this.scene.matrixWorldAutoUpdate;
+      if (prevMatrixWorldAutoUpdate) {
+        this.scene.updateMatrixWorld();
       }
-      renderer.setRenderTarget(defaultTarget);
+      this.scene.matrixWorldAutoUpdate = false;
+      try {
+        for (let camIndex = 0; camIndex < numCameras; ++camIndex) {
+          const cam = renderer.xr.getCamera().cameras[camIndex];
+          renderer.setViewport(cam.viewport);
+          this.setRenderTarget(renderTargets[camIndex]);
+          renderer.clear();
+          renderer.xr.isPresenting = true;
+          renderer.render(this.scene, cam);
+        }
+      } finally {
+        this.scene.matrixWorldAutoUpdate = prevMatrixWorldAutoUpdate;
+      }
+      this.setRenderTarget(defaultTarget);
       renderer.clear();
       renderer.xr.isPresenting = false;
       renderer.autoClearColor = false;
-      for (let eye = 0; eye < 2; eye++) {
+      for (let eye = 0; eye < numCameras; eye++) {
         for (let i = 0; i < this.passes.length - 1; ++i) {
           const lastRenderTargetIndex = i % 2;
           const nextRenderTargetIndex = (i + 1) % 2;
           defaultTarget.viewport.set(
-            (eye * this.dimensions.x) / 2,
+            (eye * this.dimensions.x) / numCameras,
             0,
-            this.dimensions.x / 2,
+            this.dimensions.x / numCameras,
             this.dimensions.y
           );
           this.passes[i].render(
@@ -131,9 +159,9 @@ export class XREffects {
         if (this.passes.length > 0) {
           const lastRenderTargetIndex = (this.passes.length - 1) % 2;
           defaultTarget.viewport.set(
-            (eye * this.dimensions.x) / 2,
+            (eye * this.dimensions.x) / numCameras,
             0,
-            this.dimensions.x / 2,
+            this.dimensions.x / numCameras,
             this.dimensions.y
           );
           this.passes[this.passes.length - 1].render(
@@ -146,24 +174,31 @@ export class XREffects {
           );
         }
       }
+      renderer.autoClearColor = prevAutoClearColor;
       renderer.xr.enabled = xrEnabled;
       renderer.xr.isPresenting = xrIsPresenting;
     }
   }
 
-  private renderSimulator() {
+  private renderSimulator(camera: THREE.Camera) {
     const defaultTarget = this.renderer.getRenderTarget()!;
     const renderer = this.renderer;
     const xrEnabled = renderer.xr.enabled;
-    const xrIsPresenting = renderer.xr.isPresenting;
-    const viewport = new THREE.Vector4();
-    renderer.getViewport(viewport);
+    const prevAutoClearColor = renderer.autoClearColor;
     renderer.xr.cameraAutoUpdate = false;
     renderer.xr.enabled = false;
     const deltaTime = this.timer.getDelta();
-    renderer.setRenderTarget(defaultTarget);
+    if (this.passes.length === 0) {
+      this.setRenderTarget(defaultTarget);
+      renderer.render(this.scene, camera);
+      renderer.xr.enabled = xrEnabled;
+      return;
+    }
+    this.setRenderTarget(this.renderTargets[0]);
     renderer.clear();
-    renderer.xr.isPresenting = false;
+    renderer.render(this.scene, camera);
+    this.setRenderTarget(defaultTarget);
+    renderer.clear();
     renderer.autoClearColor = false;
     for (let i = 0; i < this.passes.length - 1; ++i) {
       const lastRenderTargetIndex = i % 2;
@@ -188,7 +223,33 @@ export class XREffects {
         /*viewId=*/ 0
       );
     }
+    renderer.autoClearColor = prevAutoClearColor;
     renderer.xr.enabled = xrEnabled;
-    renderer.xr.isPresenting = xrIsPresenting;
+  }
+
+  dispose() {
+    let firstError: unknown;
+    for (const target of this.renderTargets) {
+      for (const dispose of [
+        () => target.depthTexture?.dispose(),
+        () => target.dispose(),
+      ]) {
+        try {
+          dispose();
+        } catch (error: unknown) {
+          firstError ??= error;
+        }
+      }
+    }
+    this.renderTargets.length = 0;
+    for (const pass of this.passes) {
+      try {
+        pass.dispose();
+      } catch (error: unknown) {
+        firstError ??= error;
+      }
+    }
+    this.passes.length = 0;
+    if (firstError !== undefined) throw firstError;
   }
 }

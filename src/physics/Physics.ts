@@ -1,4 +1,4 @@
-import type RAPIER from 'rapier3d';
+import type {RapierWorld, RapierEventQueue} from './RapierTypes';
 
 import {PhysicsOptions, RAPIERCompat} from './PhysicsOptions';
 
@@ -13,8 +13,8 @@ export class Physics {
   options?: PhysicsOptions;
   RAPIER!: RAPIERCompat;
   fps: number = 0;
-  blendedWorld!: RAPIER.World;
-  eventQueue!: RAPIER.EventQueue;
+  blendedWorld!: RapierWorld;
+  eventQueue!: RapierEventQueue;
 
   get timestep() {
     return 1 / this.fps;
@@ -54,11 +54,18 @@ export class Physics {
    * ends.
    */
   dispose() {
-    if (this.eventQueue) {
-      this.eventQueue.free();
+    let firstError: unknown;
+    for (const free of [
+      () => this.eventQueue?.free(),
+      () => this.blendedWorld?.free(),
+    ]) {
+      try {
+        free();
+      } catch (error: unknown) {
+        firstError ??= error;
+      }
     }
-    if (this.blendedWorld) {
-      this.blendedWorld.free();
-    }
+    this.initialized = false;
+    if (firstError !== undefined) throw firstError;
   }
 }
