@@ -7,6 +7,11 @@ import {WorkspaceCard} from './WorkspaceUI.js';
 import {Sam3dApiClient} from './Sam3dApiClient.js';
 import {MeshSelectionController} from './MeshSelectionController.js';
 import {TransformGizmoController} from './TransformGizmoController.js';
+import {WorkspaceAssetInteractionController} from './WorkspaceAssetInteractionController.js';
+import {
+  applyAuthoredAssetTransform,
+  readAuthoredAssetTransform,
+} from './AssetTransformState.js';
 
 const POLL_INTERVAL_MS = 1000;
 const DEFAULT_PROMPT = 'Generate this coffee mug';
@@ -63,11 +68,6 @@ function getUrlParamString(name, defaultValue = '') {
 function matrixToArray(object3D) {
   object3D.updateMatrix();
   return object3D.matrix.toArray();
-}
-
-function matrixWorldToArray(object3D) {
-  object3D.updateMatrixWorld(true);
-  return object3D.matrixWorld.toArray();
 }
 
 function getColorVector4(colorValue) {
@@ -208,8 +208,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.workspaceCatalogIndex = 0;
     this.activeAssetId = null;
     this.selectionController = null;
+    this.assetInteractionController = null;
     this.transformGizmoController = null;
     this.uiInteractionControllers = new Set();
+    this.assetSelectionControllers = new Set();
     this.rockGestureRecallController = null;
     this.isSelectionMode = false;
     this.environmentTarget = null;
@@ -238,6 +240,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.createWorkspaceUI();
     this.createPromptKeyboard();
     this.createSelectionController();
+    this.createAssetInteractionController();
     this.createTransformGizmoController();
     if (ENABLE_ROCK_GESTURE_RECALL) {
       this.createRockGestureRecallController().catch((error) => {
@@ -2103,8 +2106,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.userFlowDetailText.text = waitingForConfirm
         ? `Prompt: ${this.currentPrompt || '(empty)'}\nReview the prompt, then confirm or cancel.`
         : this.isKeyboardPromptFlowActive()
-          ? `Generated assets: ${assetCount}\nCapture screen, type a prompt, then press Enter to review it.`
-          : `Generated assets: ${assetCount}\nCapture screen, push to talk, then review the prompt before generating.`;
+          ? `Generated assets: ${assetCount}\nCapture screen, type a prompt, then press Enter to review it.${hasAssets ? '\nTap an object to select it.' : ''}`
+          : `Generated assets: ${assetCount}\nCapture screen, push to talk, then review the prompt before generating.${hasAssets ? '\nTap an object to select it.' : ''}`;
 
       this.configureUserFlowButton(SLOT_PRIMARY_LEFT, {
         text: this.getUserFlowPromptActionLabel(waitingForConfirm),
@@ -2162,10 +2165,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.userFlowModeText.text = 'Segment';
       const brushRadius = this.selectionController?.getBrushRadius?.() || 0;
       this.userFlowDetailText.text =
-        `${activeAssetInfo}\nKept-only view stays on. Use the selection tool to mark what to keep or discard.\nBrush: ${brushRadius.toFixed(2)}m`;
+        `${activeAssetInfo}\nTap an object to select it. Use Paint to mark what to keep or discard.\nBrush: ${brushRadius.toFixed(2)}m`;
 
       this.configureUserFlowButton(SLOT_PRIMARY_LEFT, {
-        text: this.isSelectionMode ? 'Select: ON' : 'Select: OFF',
+        text: this.isSelectionMode ? 'Paint: ON' : 'Paint: OFF',
         backgroundColor: this.isSelectionMode ? '#0f766e' : '#374151',
         onTriggered: () => this.toggleSelectionMode(),
       });
@@ -2219,7 +2222,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     } else if (this.userFlowMode === 'compose') {
       this.userFlowModeText.text = 'Compose';
       this.userFlowDetailText.text =
-        `${activeAssetInfo}\nTransform one asset at a time with the gizmo, then compose the current workspace.`;
+        `${activeAssetInfo}\nTap an object to select it. Arrange the workspace, then compose.`;
 
       this.configureUserFlowButton(SLOT_PRIMARY_LEFT, {
         text: 'Duplicate',
@@ -2264,6 +2267,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
         visible: hasAssets,
       });
     }
+
+    // Asset navigation in the primary headset flow is spatial: point at the
+    // object to select it. Sequential navigation remains available in Debug UI.
+    this.configureUserFlowButton(SLOT_PREVIOUS, {visible: false});
+    this.configureUserFlowButton(SLOT_NEXT, {visible: false});
   }
 
   createPromptKeyboard() {
@@ -2339,6 +2347,31 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }) || null;
   }
 
+  updateAssetHover() {
+    if (!this.assetInteractionController || !xb.core?.input) return;
+    const activeControllers = new Set();
+    const controllers = xb.core.input.controllers || [];
+    for (const controller of controllers) {
+      if (!controller?.userData?.connected) continue;
+      activeControllers.add(controller);
+    }
+    const mouseController = xb.core.input.mouseController;
+    if (mouseController) activeControllers.add(mouseController);
+
+    for (const controller of activeControllers) {
+      const uiIntersection = this.findFirstValidUiIntersection(controller);
+      const uiTargeted = !!uiIntersection && this.isUiTargetObject(uiIntersection.object);
+      this.assetInteractionController.updateHover(controller, {
+        blocked: uiTargeted,
+      });
+    }
+    for (const controller of this.assetInteractionController.hoveredByController.keys()) {
+      if (!activeControllers.has(controller)) {
+        this.assetInteractionController.removeController(controller);
+      }
+    }
+  }
+
   updateXrUiRayVisibility() {
     if (!xb.core?.renderer?.xr?.isPresenting || !xb.core?.input?.controllers) {
       return;
@@ -2367,6 +2400,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       const controller = xb.core.input.controllers[i];
       const uiIntersection = this.findFirstValidUiIntersection(controller);
       const uiTargeted = !!uiIntersection;
+      const assetTargeted = !!this.assetInteractionController?.getHoveredAssetId(controller);
 
       if (controller?.reticle) {
         if (uiIntersection) {
@@ -2396,9 +2430,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
         if (!isControllerRayVisual) {
           return;
         }
-        child.visible = uiTargeted;
-        if (uiIntersection?.distance && child.scale) {
-          child.scale.z = Math.max(uiIntersection.distance, 0.02);
+        child.visible = uiTargeted || assetTargeted;
+        const targetDistance = uiIntersection?.distance ||
+          this.assetInteractionController?.getHoverDistance(controller);
+        if (targetDistance && child.scale) {
+          child.scale.z = Math.max(targetDistance, 0.02);
         }
       });
     }
@@ -2412,6 +2448,23 @@ export class Sam3dWorkspaceScene extends xb.Script {
       },
       onStatus: (text) => this.setStatus(text),
     });
+  }
+
+  createAssetInteractionController() {
+    this.assetInteractionController = new WorkspaceAssetInteractionController({
+      sceneRoot: this,
+      onSelect: (assetId) => {
+        this.setActiveAsset(assetId);
+        this.setStatus(`Selected object ${assetId}.`);
+      },
+    });
+    for (const [assetId, root] of this.assetInstances) {
+      this.assetInteractionController.registerAsset(
+        assetId,
+        root,
+        this.assetPreviewModels.get(assetId)
+      );
+    }
   }
 
   createTransformGizmoController() {
@@ -3327,6 +3380,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       return;
     }
     this.activeAssetId = assetId;
+    this.assetInteractionController?.setSelectedAsset(assetId);
     this.syncSelectionController();
     this.syncTransformGizmo();
     this.refreshPromptText();
@@ -3375,6 +3429,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   removeAssetInstance(assetId) {
+    this.assetInteractionController?.unregisterAsset(assetId);
     this.disposeDerivedAssetView(assetId);
 
     const previewModel = this.assetPreviewModels.get(assetId);
@@ -3861,8 +3916,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.updateSelectionUi();
     this.setStatus(
       this.isSelectionMode
-        ? `Selection mode enabled for ${this.activeAssetId}. Pinch-drag to ${this.selectionController.getPaintMode() === 'keep' ? 'keep' : 'discard'} geometry with the sculpt brush.`
-        : 'Selection mode disabled. Object manipulation restored.'
+        ? `Paint mode enabled for ${this.activeAssetId}. Pinch-drag to ${this.selectionController.getPaintMode() === 'keep' ? 'keep' : 'discard'} geometry with the sculpt brush.`
+        : 'Paint mode disabled. Object selection and manipulation restored.'
     );
   }
 
@@ -3965,7 +4020,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   async enterSegmentMode({
-    preserveActive = false,
+    preserveActive = true,
     statusText = 'Segment mode started. Choose what to keep on each asset.',
   } = {}) {
     if (!this.workspaceState.assets.length) {
@@ -4674,6 +4729,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.assetInstances.set(assetRecord.assetId, authoredRoot);
     this.assetPreviewModels.set(assetRecord.assetId, previewModel);
+    this.assetInteractionController?.registerAsset(
+      assetRecord.assetId,
+      authoredRoot,
+      previewModel
+    );
     this.upsertAssetRecord({
       ...assetRecord,
       transformMatrix:
@@ -4734,18 +4794,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   getPersistedTransformMatrix(model, fallbackMatrix = null) {
-    if (!model) {
-      return fallbackMatrix;
-    }
-
-    model.updateMatrixWorld(true);
-    return model.matrixWorld.toArray();
+    return readAuthoredAssetTransform(model, fallbackMatrix);
   }
 
   applyPersistedTransformToModel(model, transformArray) {
-    if (!model || !transformArray) return;
-    this.applyTransformToModel(model, transformArray);
-    model.updateMatrixWorld(true);
+    applyAuthoredAssetTransform(model, transformArray);
   }
 
   splitAssetUrl(url) {
@@ -4850,17 +4903,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   applyTransformToModel(model, transformArray) {
-    if (!model || !transformArray) return;
-    const matrix = new THREE.Matrix4().fromArray(transformArray);
-    const position = new THREE.Vector3();
-    const quaternion = new THREE.Quaternion();
-    const scale = new THREE.Vector3();
-    matrix.decompose(position, quaternion, scale);
-    model.position.copy(position);
-    model.quaternion.copy(quaternion);
-    model.scale.copy(scale);
-    model.updateMatrix();
-    model.updateMatrixWorld(true);
+    applyAuthoredAssetTransform(model, transformArray);
   }
 
   resetWorkspace() {
@@ -4945,32 +4988,65 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const controller = event.source.controller;
     if (this.isUiTargetObject(event.target)) {
       this.uiInteractionControllers.add(controller);
+      this.assetInteractionController?.cancelSelection(controller);
       return;
     }
     if (this.transformGizmoController?.onSelectStart(event)) {
       return;
     }
-    this.selectionController?.onSelectStart(event);
+    if (this.selectionController?.getDrawMode()) {
+      const hoveredAssetId = this.assetInteractionController?.getHoveredAssetId(controller);
+      if (hoveredAssetId && hoveredAssetId !== this.activeAssetId) {
+        this.assetInteractionController.beginSelection(controller);
+        this.assetSelectionControllers.add(controller);
+        return;
+      }
+      this.selectionController.onSelectStart(event);
+      return;
+    }
+    this.assetInteractionController?.beginSelection(controller, {
+      blocked: event.target !== undefined,
+    });
   }
 
   onSelecting(event) {
-    if (this.uiInteractionControllers.has(event.source.controller)) {
+    if (
+      this.uiInteractionControllers.has(event.source.controller) ||
+      this.assetSelectionControllers.has(event.source.controller)
+    ) {
       return;
     }
     if (this.transformGizmoController?.onSelecting(event)) {
       return;
     }
-    this.selectionController?.onSelecting(event);
+    if (this.selectionController?.getDrawMode()) {
+      this.selectionController.onSelecting(event);
+    }
   }
 
   onSelectEnd(event) {
-    if (this.uiInteractionControllers.delete(event.source.controller)) {
+    const controller = event.source.controller;
+    if (this.uiInteractionControllers.delete(controller)) {
+      return;
+    }
+    if (this.assetSelectionControllers.delete(controller)) {
+      this.assetInteractionController?.endSelection(controller, {
+        released: event.reason === 'released',
+        blocked: event.target !== undefined,
+      });
       return;
     }
     if (this.transformGizmoController?.onSelectEnd(event)) {
       return;
     }
-    this.selectionController?.onSelectEnd(event);
+    if (this.selectionController?.getDrawMode()) {
+      this.selectionController.onSelectEnd(event);
+      return;
+    }
+    this.assetInteractionController?.endSelection(controller, {
+      released: event.reason === 'released',
+      blocked: event.target !== undefined,
+    });
   }
 
   update() {
@@ -4984,6 +5060,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.updateTransformGizmoUiSuppression();
     this.rockGestureRecallController?.update();
     this.selectionController?.update();
+    this.assetInteractionController?.setSelectedAsset(this.activeAssetId);
+    this.assetInteractionController?.setPaintingAsset(
+      this.selectionController?.getDrawMode() ? this.activeAssetId : null
+    );
+    this.updateAssetHover();
     this.updateXrUiRayVisibility();
   }
 
@@ -5008,6 +5089,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.rockGestureRecallController?.dispose();
     this.rockGestureRecallController = null;
     this.selectionController?.dispose();
+    this.assetInteractionController?.dispose();
     this.selectionController = null;
     this.clearAssetInstances();
     if (xb.core?.scene && xb.core.scene.environment === this.environmentTexture) {

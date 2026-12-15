@@ -34,7 +34,7 @@ describe('SAM3D workspace asset selection restoration', () => {
     controller.attach({assetId: 'asset-1', model: first.model});
     const firstPath = first.mesh.userData.selectionNodePath as string;
     controller.applySelections([{nodePath: firstPath, vertexIndices: [0, 1, 2]}]);
-    const firstSaved = records.get('asset-1');
+    const firstSaved = JSON.parse(JSON.stringify(records.get('asset-1')));
     expect(firstSaved?.[0].vertexIndices).toEqual([0, 1, 2]);
 
     controller.attach({assetId: 'asset-2', model: second.model});
@@ -42,7 +42,7 @@ describe('SAM3D workspace asset selection restoration', () => {
     controller.applySelections([
       {nodePath: second.mesh.userData.selectionNodePath as string, vertexIndices: [4, 5]},
     ]);
-    const secondSaved = records.get('asset-2');
+    const secondSaved = JSON.parse(JSON.stringify(records.get('asset-2')));
 
     controller.attach({assetId: 'asset-1', model: first.model, selections: firstSaved});
     expect(controller.exportSelections()).toEqual(firstSaved);
