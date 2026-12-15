@@ -62,8 +62,6 @@ export class MeshSelectionController {
     this.isDrawMode = false;
     this.isPinching = false;
     this.activePinchSource = null;
-    this.previewVisible = false;
-    this.selectionPreviewObjects = new Set();
     this.selectionDirty = false;
     this.implicitKeepAll = true;
     this.totalVertexCount = 0;
@@ -119,7 +117,6 @@ export class MeshSelectionController {
 
   detach() {
     this.setDrawMode(false);
-    this.clearSelectionPreview();
     this.clearSculptMesh();
     this.applyModelInteractionPolicy(true);
 
@@ -131,7 +128,6 @@ export class MeshSelectionController {
     this.meshByNodePath.clear();
     this.isPinching = false;
     this.activePinchSource = null;
-    this.previewVisible = false;
     this.selectionDirty = false;
     this.implicitKeepAll = true;
     this.totalVertexCount = 0;
@@ -225,15 +221,13 @@ export class MeshSelectionController {
   }
 
   setDrawMode(enabled) {
+    const wasDrawing = this.isDrawMode;
     this.isDrawMode = enabled && !!this.activeModel && this.meshes.length > 0;
     if (this.isDrawMode) {
+      if (!wasDrawing) this.updateSculptBounds();
       this.ensureSculptMesh();
     } else {
-      this.isPinching = false;
-      this.activePinchSource = null;
-      this.strokeWorldPoints = [];
-      this.filteredStrokePoint = null;
-      this.clearSculptMesh();
+      this.cancelStroke();
     }
     this.applyModelInteractionPolicy();
   }
@@ -286,9 +280,7 @@ export class MeshSelectionController {
     }
     this.implicitKeepAll = true;
     this.selectedVertexCount = this.totalVertexCount;
-    this.clearSelectionPreview();
     this.clearSculptMesh();
-    this.previewVisible = false;
     this.selectionDirty = false;
     this.emitSelectionChanged();
   }
@@ -379,7 +371,7 @@ export class MeshSelectionController {
     this.activeModel.scalable = false;
 
     this.activeModel.traverse((node) => {
-      if (node === this.overlay || node.userData?.isSelectionPreview) return;
+      if (node === this.overlay) return;
       node.ignoreReticleRaycast = true;
     });
   }
@@ -462,67 +454,6 @@ export class MeshSelectionController {
     if (USE_DEBUG_SPHERE_BRUSH) {
       this.appendDebugSphereInstance(visualPoint);
     }
-  }
-
-  clearSelectionPreview() {
-    for (const preview of this.selectionPreviewObjects) {
-      preview.parent?.remove(preview);
-      preview.geometry?.dispose?.();
-      preview.material?.dispose?.();
-    }
-    this.selectionPreviewObjects.clear();
-  }
-
-  renderSelectionPreview() {
-    this.clearSelectionPreview();
-    this.activeModel?.updateWorldMatrix(true, true);
-
-    let totalPreviewed = 0;
-    for (const meta of this.meshMetaByNodePath.values()) {
-      const showAll = this.implicitKeepAll;
-      if (!showAll && !meta.selectedCount) continue;
-      const selectedLocal = [];
-      const pos = meta.positionAttr.array;
-      const stride = meta.positionAttr.itemSize || 3;
-      for (let i = 0; i < meta.vertexCount; i++) {
-        if (!showAll && !meta.selectionMask[i]) continue;
-        const base = i * stride;
-        this._tmpLocalPoint.set(pos[base], pos[base + 1], pos[base + 2]);
-        meta.mesh.localToWorld(this._tmpLocalPoint);
-        this.activeModel.worldToLocal(this._tmpLocalPoint);
-        selectedLocal.push(
-          this._tmpLocalPoint.x,
-          this._tmpLocalPoint.y,
-          this._tmpLocalPoint.z
-        );
-      }
-      if (!selectedLocal.length) continue;
-
-      const previewGeom = new THREE.BufferGeometry();
-      previewGeom.setAttribute(
-        'position',
-        new THREE.Float32BufferAttribute(selectedLocal, 3)
-      );
-      const previewMat = new THREE.PointsMaterial({
-        color: 0x22c55e,
-        size: 0.01,
-        sizeAttenuation: true,
-        depthWrite: false,
-      });
-      const previewPoints = new THREE.Points(previewGeom, previewMat);
-      this.disableReticleRaycast(previewPoints);
-      // Source meshes can be hidden by kept-only mode. Parent previews to the
-      // visible ModelViewer so retained vertices remain visible over derived
-      // geometry, without sharing source geometry/material resources.
-      previewPoints.userData.isSelectionPreview = true;
-      previewPoints.xb = {...previewPoints.xb, pointerEvents: 'none'};
-      this.activeModel.add(previewPoints);
-      this.selectionPreviewObjects.add(previewPoints);
-      totalPreviewed += selectedLocal.length / 3;
-    }
-
-    this.previewVisible = totalPreviewed > 0;
-    return totalPreviewed;
   }
 
   ensureSculptMesh() {
@@ -1027,7 +958,7 @@ export class MeshSelectionController {
   }
 
   onSelectStart(event) {
-    if (!this.isDrawMode) return;
+    if (!this.isDrawMode || this.isPinching) return;
     this.isPinching = true;
     this.activePinchSource = event.source.controller;
     this.strokeWorldPoints = [];
@@ -1038,22 +969,25 @@ export class MeshSelectionController {
   }
 
   onSelecting(event) {
-    if (!this.isDrawMode || !this.isPinching) return;
-    const source = event.source.controller || this.activePinchSource;
-    this.activePinchSource = source;
-    this.sampleDrawFromSource(source);
+    if (!this.isDrawMode || !this.isPinching ||
+      event.source.controller !== this.activePinchSource) return;
+    this.sampleDrawFromSource(this.activePinchSource);
   }
 
   onSelectEnd(event) {
-    if (!this.isDrawMode) return;
-    if (!this.activePinchSource || event.source.controller === this.activePinchSource) {
+    if (!this.isDrawMode || !this.isPinching) return;
+    if (event.source.controller === this.activePinchSource) {
+      if (event.reason !== 'released') {
+        this.cancelStroke();
+        return;
+      }
+
       this.isPinching = false;
       this.activePinchSource = null;
       this.filteredStrokePoint = null;
 
       const didChange = this.applyStrokeToSelection();
       this.clearSculptMesh();
-      this.renderSelectionPreview();
 
       if (didChange) {
         this.selectionDirty = false;
@@ -1068,10 +1002,22 @@ export class MeshSelectionController {
     }
   }
 
+  cancelStroke() {
+    this.isPinching = false;
+    this.activePinchSource = null;
+    this.filteredStrokePoint = null;
+    this.clearSculptMesh();
+  }
+
   update() {
     if (!this.isDrawMode) return;
     if (this.isPinching && this.activePinchSource) {
-      this.sampleDrawFromSource(this.activePinchSource);
+      const source = this.activePinchSource;
+      if (source.visible === false || source.userData?.connected === false) {
+        this.cancelStroke();
+      } else if (source.userData?.selected !== false) {
+        this.sampleDrawFromSource(source);
+      }
       return;
     }
     this.updateIdlePreview();

@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 
+// Scale factors match the original TransformGizmoController behavior.
+export const MIN_SCALE_FACTOR = 0.01;
+export const MAX_SCALE_FACTOR = 50;
+
 /**
  * The authored asset root is the workspace's canonical transform owner.
  * Interaction implementations must write user transforms to this object so

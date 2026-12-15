@@ -4,6 +4,7 @@ import * as THREE from 'three';
 vi.mock('xrblocks', () => ({}));
 
 import {MeshSelectionController} from '../../../samples/sam3d_workspace/MeshSelectionController.js';
+import {WorkspaceTwoHandScaleController} from '../../../samples/sam3d_workspace/WorkspaceTwoHandScaleController.js';
 
 describe('SAM3D workspace asset selection restoration', () => {
   let controller: MeshSelectionController | undefined;
@@ -46,14 +47,11 @@ describe('SAM3D workspace asset selection restoration', () => {
 
     controller.attach({assetId: 'asset-1', model: first.model, selections: firstSaved});
     expect(controller.exportSelections()).toEqual(firstSaved);
-    expect(first.mesh.children.some((child) => child.userData.isSelectionPreview)).toBe(false);
     expect(records.get('asset-2')).toEqual(secondSaved);
     controller.attach({assetId: 'asset-2', model: second.model, selections: secondSaved});
     controller.applySelections([{nodePath: second.mesh.userData.selectionNodePath as string, vertexIndices: [1, 2, 3]}]);
-    expect(second.mesh.children.some((child) => child.userData.isSelectionPreview)).toBe(false);
     controller.attach({assetId: 'asset-1', model: first.model, selections: firstSaved});
     expect(controller.exportSelections()).toEqual(firstSaved);
-    expect(first.mesh.children.some((child) => child.userData.isSelectionPreview)).toBe(false);
   });
 
   it('keeps brush source geometry/counts stable across repeated kept-view rebuilds', () => {
@@ -101,7 +99,7 @@ describe('SAM3D workspace asset selection restoration', () => {
     }
   });
 
-  it('renders retained-vertex preview independently when source meshes are hidden', () => {
+  it('saves a completed stroke without adding a retained-point overlay', () => {
     const scene = new THREE.Group();
     const model = new THREE.Group();
     const visualRoot = new THREE.Object3D();
@@ -111,19 +109,87 @@ describe('SAM3D workspace asset selection restoration', () => {
     visualRoot.add(source);
     model.add(visualRoot);
     scene.add(model);
-    controller = new MeshSelectionController({sceneRoot: scene});
+    const onSelectionChanged = vi.fn();
+    controller = new MeshSelectionController({sceneRoot: scene, onSelectionChanged});
     controller.attach({assetId: 'preview', model});
-    source.visible = false;
+    controller.setDrawMode(true);
+    controller.setPaintMode('discard');
+    vi.spyOn(controller, 'sampleDrawFromSource').mockImplementation(() => {});
+    const event = {source: {controller: new THREE.Group()}, reason: 'released'};
+    const vertex = new THREE.Vector3().fromBufferAttribute(sourceGeometry.getAttribute('position'), 0);
+    controller.onSelectStart(event);
+    controller.strokeWorldPoints = [source.localToWorld(vertex)];
+    controller.onSelectEnd(event);
 
-    const count = controller.renderSelectionPreview();
-    const previews = model.children.filter((child) => child.userData.isSelectionPreview);
-    expect(count).toBe(sourceGeometry.getAttribute('position').count);
-    expect(previews).toHaveLength(1);
-    expect(previews[0].parent).toBe(model);
-    expect(previews[0].geometry).not.toBe(sourceGeometry);
-    expect(previews[0].visible).toBe(true);
+    expect(controller.getSelectionCount()).toBeLessThan(sourceGeometry.getAttribute('position').count);
+    expect(onSelectionChanged).toHaveBeenCalledWith(expect.objectContaining({
+      assetId: 'preview',
+      selections: controller.exportSelections(),
+    }));
+    expect(model.children).toEqual([visualRoot]);
+  });
 
-    controller.clearSelectionPreview();
-    expect(model.children.some((child) => child.userData.isSelectionPreview)).toBe(false);
+  it('preserves the mask and updates brush bounds after a combined transform', () => {
+    const scene = new THREE.Group();
+    const root = new THREE.Group();
+    const model = new THREE.Group();
+    const visual = new THREE.Group();
+    visual.name = 'ModelViewerVisual';
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry());
+    visual.add(mesh);
+    model.add(visual);
+    root.add(model);
+    scene.add(root);
+    controller = new MeshSelectionController({sceneRoot: scene});
+    controller.attach({assetId: 'mug', model});
+    controller.applySelections([{nodePath: mesh.userData.selectionNodePath, vertexIndices: [0, 2]}]);
+    const mask = structuredClone(controller.exportSelections());
+
+    const a = new THREE.Group();
+    const b = new THREE.Group();
+    b.position.x = 0.2;
+    const transform = new WorkspaceTwoHandScaleController();
+    expect(transform.start('mug', root, model, a, b)).toBe(true);
+    b.position.set(0, 0.4, 0);
+    expect(transform.update()).toBe(true);
+    expect(transform.end(b)).toBe(true);
+
+    expect(controller.exportSelections()).toEqual(mask);
+    controller.setDrawMode(true);
+    expect(controller.sculptBounds.getSize(new THREE.Vector3()).x).toBeCloseTo(2);
+  });
+
+  it('keeps a stroke with its original source and discards it on tracking loss', () => {
+    const root = new THREE.Group();
+    const model = new THREE.Group();
+    model.add(new THREE.Mesh(new THREE.BoxGeometry()));
+    root.add(model);
+    controller = new MeshSelectionController({sceneRoot: root});
+    controller.attach({assetId: 'mug', model});
+    controller.setDrawMode(true);
+    const sample = vi.spyOn(controller, 'sampleDrawFromSource').mockImplementation(() => {});
+    const apply = vi.spyOn(controller, 'applyStrokeToSelection').mockReturnValue(false);
+    const first = new THREE.Group();
+    const second = new THREE.Group();
+    const firstEvent = {source: {controller: first}, reason: 'released'};
+    const secondEvent = {source: {controller: second}, reason: 'released'};
+
+    controller.onSelectStart(firstEvent);
+    controller.onSelectStart(secondEvent);
+    controller.onSelecting(secondEvent);
+    controller.onSelectEnd(secondEvent);
+    expect(sample.mock.calls).toEqual([[first, true]]);
+    expect(apply).not.toHaveBeenCalled();
+    controller.onSelectEnd(firstEvent);
+    expect(apply).toHaveBeenCalledTimes(1);
+
+    controller.onSelectStart(firstEvent);
+    first.visible = false;
+    controller.update();
+    first.visible = true;
+    controller.onSelecting(firstEvent);
+    controller.onSelectEnd(firstEvent);
+    expect(sample.mock.calls).toEqual([[first, true], [first, true]]);
+    expect(apply).toHaveBeenCalledTimes(1);
   });
 });

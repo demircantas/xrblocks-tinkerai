@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
+import {MAX_SCALE_FACTOR, MIN_SCALE_FACTOR} from './AssetTransformState.js';
+import {isTransformSourceHeld} from './WorkspaceTwoHandScaleController.js';
 
 const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -12,14 +14,22 @@ const SCALE_HANDLE_SIZE = 0.18;
 const HANDLE_OPACITY = 0.5;
 const HOVER_OPACITY = 1.0;
 const ACTIVE_OPACITY = 1.0;
-const MIN_SCALE = 0.01;
-const MAX_SCALE = 50;
 const DIRECT_GRAB_TORUS_THRESHOLD = 0.22;
 const DIRECT_GRAB_SPHERE_THRESHOLD = 0.22;
 const DIRECT_GRAB_BOX_THRESHOLD = 0.18;
 
+function isFinitePosition(position) {
+  return Number.isFinite(position.x) && Number.isFinite(position.y) &&
+    Number.isFinite(position.z);
+}
+
 export class TransformGizmoController {
-  constructor({sceneRoot, onTransformChanged = () => {}, onStatus = () => {}} = {}) {
+  constructor({
+    sceneRoot,
+    onTransformChanged = () => {},
+    onStatus = () => {},
+    visibleHandleNames = null,
+  } = {}) {
     this.sceneRoot = sceneRoot;
     this.onTransformChanged = onTransformChanged;
     this.onStatus = onStatus;
@@ -27,6 +37,7 @@ export class TransformGizmoController {
     this.root = new THREE.Group();
     this.root.name = 'TransformGizmoRoot';
     this.root.visible = false;
+    this.root.xb = {pointerEvents: 'none'};
     this.root.renderOrder = 20;
     this.root.userData.isTransformGizmoRoot = true;
     this.sceneRoot.add(this.root);
@@ -66,6 +77,7 @@ export class TransformGizmoController {
     this.pointerWorldPosition = new THREE.Vector3();
 
     this.buildHandles();
+    this.setVisibleHandleNames(visibleHandleNames);
   }
 
   dispose() {
@@ -82,8 +94,7 @@ export class TransformGizmoController {
       this.stopInteraction();
     }
     this.target = target || null;
-    this.enabled = !!this.target && enabled;
-    this.root.visible = this.enabled;
+    this.setEnabled(enabled);
     this.update();
   }
 
@@ -93,6 +104,7 @@ export class TransformGizmoController {
       this.stopInteraction();
     }
     this.root.visible = this.enabled;
+    this.root.xb.pointerEvents = this.enabled ? 'auto' : 'none';
   }
 
 
@@ -113,8 +125,9 @@ export class TransformGizmoController {
   }
 
   onSelectStart(event) {
-    if (!this.enabled || !this.target) return false;
+    if (!this.enabled || !this.target || this.activeInteraction) return false;
     const controller = event.source.controller;
+    if (!isTransformSourceHeld(controller)) return false;
     const hit = this.findHandleHit(event, controller);
     if (!hit) return false;
 
@@ -122,6 +135,7 @@ export class TransformGizmoController {
     if (!interaction) return false;
 
     this.activeInteraction = interaction;
+    interaction.inputSource = controller.inputSource;
     this.setHandleActive(interaction.handle, true);
     this.onStatus(interaction.statusStart || 'Transform interaction started.');
     return true;
@@ -310,7 +324,7 @@ export class TransformGizmoController {
     for (const intersection of intersections) {
       let current = intersection.object;
       while (current) {
-        if (current.userData?.transformHandle) {
+        if (current.parent === this.root && current.visible && current.userData?.transformHandle) {
           return {
             intersection,
             object: current,
@@ -336,7 +350,7 @@ export class TransformGizmoController {
 
     for (const mesh of this.handles) {
       const handle = mesh.userData?.transformHandle;
-      if (!handle) continue;
+      if (!handle || !mesh.visible) continue;
       const localPoint = mesh.worldToLocal(controllerWorld.clone());
       let score = Infinity;
       let hitPointLocal = null;
@@ -412,6 +426,7 @@ export class TransformGizmoController {
     if (handle.type === 'move') {
       if (xb.core.renderer?.xr?.isPresenting) {
         const controllerWorldPosition = this.getControllerWorldPosition(controller);
+        if (!controllerWorldPosition) return null;
         return {
           mode: 'move',
           controller,
@@ -446,6 +461,7 @@ export class TransformGizmoController {
     if (handle.type === 'scale') {
       if (xb.core.renderer?.xr?.isPresenting) {
         const controllerWorldPosition = this.getControllerWorldPosition(controller);
+        if (!controllerWorldPosition) return null;
         const startDistance = controllerWorldPosition.distanceTo(originalPosition);
         return {
           mode: 'scale',
@@ -485,10 +501,23 @@ export class TransformGizmoController {
 
   updateInteraction(interaction, controller) {
     if (!this.target) return;
+    if (
+      !isTransformSourceHeld(controller) ||
+      controller.inputSource !== interaction.inputSource ||
+      xb.core.input?.controllersEnabled === false ||
+      (controller.inputSource && xb.core.input?.controllers &&
+        !xb.core.input.controllers.includes(controller))
+    ) {
+      this.stopInteraction();
+      return;
+    }
 
     if (interaction.mode === 'rotate') {
       const point = this.getRotationInteractionPoint(controller, this.plane);
-      if (!point) return;
+      if (!point) {
+        if (xb.core.renderer?.xr?.isPresenting) this.stopInteraction();
+        return;
+      }
       const currentVector = this.projectPointToPlane(point, interaction.centerWorld, interaction.axisWorld);
       if (!currentVector || currentVector.lengthSq() < 1e-6) return;
       const angle = this.computeSignedAngle(interaction.startVector, currentVector, interaction.axisWorld);
@@ -498,6 +527,10 @@ export class TransformGizmoController {
     } else if (interaction.mode === 'move') {
       if (xb.core.renderer?.xr?.isPresenting && interaction.controllerStartPosition) {
         const controllerPosition = this.getControllerWorldPosition(controller);
+        if (!controllerPosition) {
+          this.stopInteraction();
+          return;
+        }
         const delta = this.delta.copy(controllerPosition).sub(interaction.controllerStartPosition);
         const nextWorldPosition = this.tmpVector.copy(interaction.originalPosition).add(delta);
         this.setTargetWorldPosition(nextWorldPosition);
@@ -512,13 +545,21 @@ export class TransformGizmoController {
       let distance = 0;
       if (xb.core.renderer?.xr?.isPresenting) {
         const controllerPosition = this.getControllerWorldPosition(controller);
+        if (!controllerPosition) {
+          this.stopInteraction();
+          return;
+        }
         distance = Math.max(controllerPosition.distanceTo(interaction.originalPosition), 1e-4);
       } else {
         const point = this.intersectControllerPlane(controller, interaction.plane);
         if (!point) return;
         distance = Math.max(point.distanceTo(interaction.originalPosition), 1e-4);
       }
-      const factor = THREE.MathUtils.clamp(distance / interaction.startDistance, MIN_SCALE, MAX_SCALE);
+      const factor = THREE.MathUtils.clamp(
+        distance / interaction.startDistance,
+        MIN_SCALE_FACTOR,
+        MAX_SCALE_FACTOR
+      );
       this.target.scale.copy(interaction.originalScale).multiplyScalar(factor);
       this.target.updateMatrix();
       this.target.updateMatrixWorld(true);
@@ -598,6 +639,18 @@ export class TransformGizmoController {
     return this.tmpVector.copy(localAxis).applyQuaternion(this.targetWorldQuaternion).normalize().clone();
   }
 
+  setVisibleHandleNames(names = null) {
+    const visibleNames = names ? new Set(names) : null;
+    for (const mesh of this.handles) {
+      const name = mesh.userData?.transformHandle?.name;
+      mesh.visible = !visibleNames || visibleNames.has(name);
+      mesh.xb = {...mesh.xb, pointerEvents: mesh.visible ? 'auto' : 'none'};
+      if (!mesh.visible && this.activeInteraction?.handle.name === name) {
+        this.stopInteraction();
+      }
+    }
+  }
+
   projectPointToPlane(point, center, axisNormal) {
     const projected = this.tmpVector2.copy(point).sub(center);
     const normalComponent = axisNormal.dot(projected);
@@ -617,7 +670,8 @@ export class TransformGizmoController {
 
   getControllerWorldPosition(controller) {
     controller.updateMatrixWorld(true);
-    return controller.getWorldPosition(this.pointerWorldPosition).clone();
+    const position = controller.getWorldPosition(this.pointerWorldPosition);
+    return isFinitePosition(position) ? position.clone() : null;
   }
 
   getRotationInteractionPoint(controller, plane) {
@@ -635,7 +689,7 @@ export class TransformGizmoController {
     this.raycaster.ray.origin.copy(this.controllerOrigin);
     this.raycaster.ray.direction.copy(this.controllerDirection);
     const result = this.raycaster.ray.intersectPlane(plane, this.currentPoint);
-    return result ? this.currentPoint.clone() : null;
+    return result && isFinitePosition(result) ? this.currentPoint.clone() : null;
   }
 
   setTargetWorldPosition(worldPosition) {

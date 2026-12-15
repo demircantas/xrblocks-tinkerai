@@ -104,6 +104,10 @@ export class WorkspaceAssetInteractionController {
     if (controller) this.selectionCandidates.delete(controller);
   }
 
+  cancelPendingSelections() {
+    this.selectionCandidates.clear();
+  }
+
   updateHover(controller, {blocked = false} = {}) {
     if (!controller) return null;
     const ray = this.rayFromController(controller);
