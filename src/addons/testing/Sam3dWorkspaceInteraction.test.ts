@@ -1,5 +1,6 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import * as THREE from 'three';
+import {acceleratedRaycast, MeshBVH} from 'three-mesh-bvh';
 import {core} from 'xrblocks';
 
 const inputControllers = vi.hoisted(() => [] as THREE.Group[]);
@@ -39,6 +40,8 @@ vi.mock('xrblocks/addons/virtualkeyboard/Keyboard.js', () => ({Keyboard: THREE.G
 import {HitRegistry} from '../../interaction/HitRegistry.js';
 import {Sam3dWorkspaceScene} from '../../../samples/sam3d_workspace/Sam3dWorkspaceScene.js';
 import {WorkspaceAssetInteractionController} from '../../../samples/sam3d_workspace/WorkspaceAssetInteractionController.js';
+import {WorkspaceAssetChooser} from '../../../samples/sam3d_workspace/WorkspaceAssetChooser.js';
+import {findNearFieldAsset} from '../../../samples/sam3d_workspace/WorkspaceNearField.js';
 import {TransformGizmoController} from '../../../samples/sam3d_workspace/TransformGizmoController.js';
 import {
   canClaimWorkspaceScale,
@@ -116,6 +119,7 @@ function makeInteractionScene() {
     scene.workspaceState.assets.push({assetId: id});
   }
   scene.createAssetInteractionController();
+  scene.assetInteractionController.selectionMode = 'cycle';
   scene.createTwoHandScaleController();
   scene.createTransformGizmoController();
   scene.setActiveAsset('mug');
@@ -201,6 +205,279 @@ describe('SAM3D workspace gesture routing', () => {
     end(left);
     start(left);
     expect(scene.twoHandScaleController.isActive()).toBe(true);
+  });
+
+  it('keeps a nearby first pinch eligible for a click until a valid pair starts', () => {
+    const {scene, left, right, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    picker.hoveredByController.set(left, 'other');
+    start(left);
+    expect(scene.twoHandScaleClaims.has(left)).toBe(true);
+    expect(picker.selectionCandidates.has(left)).toBe(true);
+    expect(scene.twoHandScaleController.isActive()).toBe(false);
+    end(left);
+    expect(scene.activeAssetId).toBe('other');
+
+    scene.setActiveAsset('mug');
+    picker.hoveredByController.set(left, 'other');
+    picker.hoveredByController.set(right, 'mug');
+    start(left);
+    start(right);
+    expect(scene.twoHandScaleController.isActive()).toBe(true);
+    expect(picker.selectionCandidates.size).toBe(0);
+    end(left);
+    end(right);
+    expect(scene.activeAssetId).toBe('mug');
+  });
+
+  it('opens and selects from the chooser through scene gesture routing', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    scene.assetInteractionController.selectionMode = 'chooser';
+    const other = scene.getAssetPreviewModel('other').children[0];
+    other.position.z = -2.5;
+    left.position.set(0, 0, 0);
+    scene.assetInteractionController.updateHover(left);
+    start(left);
+    end(left);
+    expect(scene.assetChooser.group).toBeTruthy();
+    expect(scene.activeAssetId).toBe('mug');
+    const tile = scene.assetChooser.targets[1];
+    const direction = tile.getWorldPosition(new THREE.Vector3()).normalize();
+    left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+    start(left);
+    end(left);
+    expect(scene.assetChooser.group).toBeNull();
+    expect(scene.activeAssetId).toBe('other');
+  });
+
+  it('reserves the translation sphere when the fingertip is near it', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    picker.nearFieldEnabled = true;
+    const gizmo = scene.transformGizmoController;
+    gizmo.root.updateWorldMatrix(true, true);
+    const point = gizmo.root.getWorldPosition(new THREE.Vector3());
+    expect(gizmo.containsMoveHandlePoint(point, 0.035)).toBe(true);
+    vi.spyOn(scene, 'getNearFieldPoint').mockReturnValue(point);
+    vi.spyOn(gizmo, 'onSelectStart').mockReturnValue(false);
+    start(left);
+    expect(picker.selectionCandidates.has(left)).toBe(false);
+    end(left);
+    expect(scene.activeAssetId).toBe('mug');
+  });
+
+  it('blocks other workspace controls while the chooser is open and preserves selection on close', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const panel = new THREE.Group();
+    panel.xb = {pointerEvents: 'auto'};
+    panel.userData.isWorkspaceUiRoot = true;
+    scene.add(panel);
+    const picker = scene.assetInteractionController;
+    const ray = picker.rayFromController(left);
+    scene.assetChooser.open(['mug', 'other'], picker.assets, ray);
+    expect(panel.xb.pointerEvents).toBe('none');
+    expect(scene.assetChooser.group.userData.xrblocksOverlay).toBe(true);
+    start(left, panel);
+    end(left);
+    expect(scene.assetChooser.group).toBeTruthy();
+    expect(scene.activeAssetId).toBe('mug');
+    const close = scene.assetChooser.targets.at(-1);
+    const direction = close.getWorldPosition(new THREE.Vector3()).sub(left.position).normalize();
+    left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+    start(left);
+    end(left);
+    expect(scene.assetChooser.group).toBeNull();
+    expect(scene.activeAssetId).toBe('mug');
+    expect(panel.xb.pointerEvents).toBe('auto');
+  });
+
+  it('keeps clicks available when a nearby pair cannot start', () => {
+    const {scene, left, right, start, end} = makeInteractionScene();
+    right.position.copy(left.position);
+    const picker = scene.assetInteractionController;
+    picker.hoveredByController.set(left, 'other');
+    picker.hoveredByController.set(right, 'mug');
+    start(left);
+    start(right);
+    expect(scene.twoHandScaleController.isActive()).toBe(false);
+    expect(scene.twoHandScaleClaims.size).toBe(0);
+    expect(picker.selectionCandidates.has(left)).toBe(true);
+    expect(picker.selectionCandidates.has(right)).toBe(true);
+    end(left);
+    expect(scene.activeAssetId).toBe('other');
+    end(right);
+    expect(scene.twoHandScaleController.isActive()).toBe(false);
+  });
+
+  it.each(['nearest', 'cycle'])('commits a nearby %s click when the held flag clears before selectend', (mode) => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    picker.selectionMode = mode;
+    const other = scene.getAssetPreviewModel('other').children[0];
+    other.position.set(-0.35, 0, -2.32);
+    left.position.x = -0.28;
+    expect(picker.updateHover(left)).toBe('other');
+    start(left);
+    expect(scene.twoHandScaleClaims.has(left)).toBe(true);
+    left.userData.selected = false;
+    scene.update();
+    expect(scene.twoHandScaleClaims.has(left)).toBe(false);
+    expect(picker.selectionCandidates.get(left)?.assetId).toBe('other');
+    end(left);
+    expect(scene.activeAssetId).toBe('other');
+  });
+
+  it('lets a nearby ray click through the translation sphere grab margin in nearest mode', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    picker.selectionMode = 'nearest';
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const gizmo = scene.transformGizmoController;
+    const other = scene.getAssetPreviewModel('other').children[0];
+    other.position.set(0.38, 0, -2.15);
+    gizmo.root.updateWorldMatrix(true, true);
+    left.position.copy(gizmo.root.localToWorld(new THREE.Vector3(0.17, 0, 0)));
+    const direction = other.getWorldPosition(new THREE.Vector3()).sub(left.position).normalize();
+    left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+    expect(gizmo.findHandleByProximity(left)).toBeTruthy();
+    expect(picker.updateHover(left)).toBe('other');
+    start(left);
+    expect(gizmo.isInteracting()).toBe(false);
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.gizmoUiSuppressionActive).toBe(false);
+    end(left);
+    expect(scene.activeAssetId).toBe('other');
+  });
+
+  it('paints the active front asset when cycling would highlight the one behind', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    picker.selectionMode = 'cycle';
+    left.position.set(0, 0, 0);
+    expect(picker.updateHover(left)).toBe('other');
+    const paint = {getDrawMode: () => true, onSelectStart: vi.fn(), onSelectEnd: vi.fn()};
+    scene.selectionController = paint;
+    scene.isSelectionMode = true;
+    start(left);
+    end(left);
+    expect(paint.onSelectStart).toHaveBeenCalledOnce();
+    expect(paint.onSelectEnd).toHaveBeenCalledOnce();
+    expect(scene.activeAssetId).toBe('mug');
+    scene.updateAssetHover();
+    expect(picker.getHoveredAssetId(left)).toBe('mug');
+  });
+
+  it.each(['mode change', 'XR exit', 'tracking loss', 'asset removal'])(
+    'cancels a pending click on %s',
+    (reason) => {
+      const {scene, left, start, end} = makeInteractionScene();
+      const picker = scene.assetInteractionController;
+      const onSelect = vi.fn();
+      picker.onSelect = onSelect;
+      picker.hoveredByController.set(left, 'other');
+      start(left);
+      expect(picker.selectionCandidates.has(left)).toBe(true);
+      if (reason === 'mode change') scene.applyWorkspaceInteractionPolicy();
+      if (reason === 'XR exit') scene.onXRSessionEnded();
+      if (reason === 'tracking loss') {
+        left.visible = false;
+        scene.update();
+        left.visible = true;
+      }
+      if (reason === 'asset removal') scene.removeAssetInstance('other');
+      end(left);
+      expect(onSelect).not.toHaveBeenCalled();
+    }
+  );
+
+  it('keeps nearby panels interactive until a transform or paint stroke owns input', () => {
+    const {scene, left, right, start, end} = makeInteractionScene();
+    const panel = () => Object.assign(new THREE.Group(), {draggable: true, selectable: true});
+    scene.mainPanel = panel();
+    scene.selectionPanel = panel();
+    scene.transformPanel = panel();
+    scene.libraryPanel = panel();
+    scene.userFlowPanel = panel();
+    scene.debugUiEnabled = true;
+    scene.mainPanel.userData.isWorkspaceUiRoot = true;
+    vi.spyOn(scene, 'setDebugPanelVisibility').mockRestore();
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+
+    // The source is close to the asset and the sphere, but the panel owns the UI hit.
+    scene.transformGizmoController.root.getWorldPosition(left.position);
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.gizmoUiSuppressionActive).toBe(false);
+    expect(scene.mainPanel.selectable).toBe(true);
+    start(left, scene.mainPanel);
+    expect(scene.twoHandScaleClaims.size).toBe(0);
+    expect(scene.assetInteractionController.selectionCandidates.size).toBe(0);
+    end(left);
+
+    start(left, new THREE.Group());
+    expect(scene.transformGizmoController.isInteracting()).toBe(false);
+    end(left);
+    start(left);
+    expect(scene.transformGizmoController.isInteracting()).toBe(true);
+    expect(scene.twoHandScaleClaims.size).toBe(0);
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.mainPanel.selectable).toBe(false);
+    end(left);
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.mainPanel.selectable).toBe(true);
+
+    left.position.set(-0.2, 0, -2);
+    start(left);
+    start(right);
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.gizmoUiSuppressionActive).toBe(true);
+    expect(scene.mainPanel.selectable).toBe(false);
+    end(left);
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.mainPanel.selectable).toBe(true);
+    expect(scene.mainPanel.draggable).toBe(true);
+    end(right);
+
+    scene.isSelectionMode = true;
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.gizmoUiSuppressionActive).toBe(false);
+    scene.selectionController = {isPinching: true, activePinchSource: left};
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.mainPanel.selectable).toBe(false);
+    scene.selectionController.isPinching = false;
+    scene.updateTransformGizmoUiSuppression();
+    expect(scene.mainPanel.selectable).toBe(true);
+  });
+
+  it('preserves paint and SDK target ownership near the selected asset', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const paint = {
+      getDrawMode: () => true,
+      onSelectStart: vi.fn(),
+      onSelectEnd: vi.fn(),
+    };
+    scene.isSelectionMode = true;
+    scene.selectionController = paint;
+    scene.assetInteractionController.hoveredByController.set(left, 'mug');
+
+    start(left, new THREE.Group());
+    end(left);
+    expect(paint.onSelectStart).not.toHaveBeenCalled();
+    expect(scene.twoHandScaleClaims.size).toBe(0);
+
+    start(left);
+    expect(paint.onSelectStart).toHaveBeenCalledOnce();
+    expect(scene.assetInteractionController.selectionCandidates.size).toBe(0);
+    end(left);
+    expect(paint.onSelectEnd).toHaveBeenCalledOnce();
+
+    const onSelect = vi.fn();
+    scene.assetInteractionController.onSelect = onSelect;
+    scene.assetInteractionController.hoveredByController.set(left, 'other');
+    start(left);
+    expect(scene.assetInteractionController.selectionCandidates.has(left)).toBe(true);
+    end(left);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('other');
+    expect(paint.onSelectStart).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -327,6 +604,60 @@ describe('SAM3D workspace object interaction foundation', () => {
     scene?.clear();
     picker = undefined;
     scene = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it('accepts short releases and expires long pinches even without a frame update', () => {
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    scene = new THREE.Group();
+    const onSelect = vi.fn();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, onSelect});
+    const asset = makeAsset(-2);
+    picker.registerAsset('mug', asset.root, asset.content);
+    const controller = makeController();
+
+    picker.beginSelection(controller);
+    now += 300;
+    expect(picker.endSelection(controller, {released: true})).toBe('mug');
+    picker.beginSelection(controller);
+    now += 301;
+    expect(picker.endSelection(controller, {released: true})).toBeNull();
+    picker.beginSelection(controller);
+    now += 301;
+    picker.updatePendingSelections();
+    expect(picker.selectionCandidates.size).toBe(0);
+    expect(picker.endSelection(controller, {released: true})).toBeNull();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the configured click duration and cancels lost, replaced, or removed targets', () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, clickDurationMs: 80});
+    const asset = makeAsset(-2);
+    picker.registerAsset('mug', asset.root, asset.content);
+    const controller = makeController();
+    picker.beginSelection(controller);
+    now = 81;
+    expect(picker.endSelection(controller, {released: true})).toBeNull();
+
+    picker.beginSelection(controller);
+    controller.visible = false;
+    picker.updatePendingSelections();
+    controller.visible = true;
+    expect(picker.endSelection(controller, {released: true})).toBeNull();
+
+    picker.beginSelection(controller);
+    Object.assign(controller, {inputSource: {} as XRInputSource});
+    expect(picker.endSelection(controller, {released: true})).toBeNull();
+    picker.beginSelection(controller);
+    picker.updatePendingSelections(() => false);
+    expect(picker.endSelection(controller, {released: true})).toBeNull();
+    picker.beginSelection(controller);
+    picker.unregisterAsset('mug');
+    expect(picker.endSelection(controller, {released: true})).toBeNull();
   });
 
   it('picks the nearest visible asset without enabling its XR pointer hits', () => {
@@ -343,6 +674,187 @@ describe('SAM3D workspace object interaction foundation', () => {
       .toBe('near');
     expect(far.root.xb?.pointerEvents).toBe('none');
     expect(near.root.xb?.pointerEvents).toBe('none');
+  });
+
+  it('skips hidden full meshes before raycasting Paint mode hover', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({
+      sceneRoot: scene, outlinesEnabled: false, selectionMode: 'cycle',
+    });
+    const hidden = makeAsset(-2);
+    const hiddenRaycast = vi.spyOn(hidden.mesh, 'raycast');
+    const kept = makeAsset(-3);
+    hidden.content.visible = false;
+    kept.content.add(hidden.content);
+    picker.registerAsset('kept', kept.root, kept.content);
+    const neighbor = makeAsset(-4);
+    picker.registerAsset('neighbor', neighbor.root, neighbor.content);
+    expect(picker.updateHover(makeController(), {nearestOnly: true})).toBe('kept');
+    expect(hiddenRaycast).not.toHaveBeenCalled();
+  });
+
+  it('cycles three overlapping assets by their first surface and wraps on release', () => {
+    scene = new THREE.Group();
+    const onSelect = vi.fn();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, selectionMode: 'cycle', onSelect});
+    for (const [id, z] of [['rear', -2.3], ['middle', -2.15], ['front', -2]] as const) {
+      const {root, content} = makeAsset(z);
+      picker.registerAsset(id, root, content);
+    }
+    const controller = makeController();
+    for (const [click, id] of ['front', 'middle', 'rear', 'front'].entries()) {
+      expect(picker.updateHover(controller)).toBe(id);
+      expect(onSelect).toHaveBeenCalledTimes(click);
+      expect(picker.beginSelection(controller)).toBe(id);
+      controller.position.x = 1;
+      expect(picker.updateHover(controller)).toBe(id);
+      expect(picker.endSelection(controller, {released: true})).toBe(id);
+      controller.position.x = 0;
+    }
+    expect(onSelect.mock.calls.flat()).toEqual(['front', 'middle', 'rear', 'front']);
+  });
+
+  it.each([false, true])('finds enclosed and exit surfaces with BVH enabled = %s', (useBvh) => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, selectionMode: 'cycle'});
+    const outer = makeAsset(-2);
+    outer.mesh.scale.setScalar(3);
+    const inner = makeAsset(-2);
+    if (useBvh) {
+      for (const {mesh} of [inner, outer]) {
+        Object.assign(mesh.geometry, {boundsTree: new MeshBVH(mesh.geometry)});
+        mesh.raycast = acceleratedRaycast;
+      }
+    }
+    picker.registerAsset('inner', inner.root, inner.content);
+    picker.registerAsset('outer', outer.root, outer.content);
+    const controller = makeController();
+    expect(picker.collectSelectionHits(picker.rayFromController(controller)).map((hit) => hit.assetId))
+      .toEqual(['outer', 'inner']);
+    picker.setSelectedAsset('outer');
+    expect(picker.updateHover(controller)).toBe('inner');
+    controller.position.z = -2;
+    const insideRay = picker.rayFromController(controller);
+    const candidates = picker.collectSelectionHits(insideRay);
+    expect(candidates.map((hit) => hit.assetId)).toEqual(['inner', 'outer']);
+    expect(candidates[0].distance).toBeCloseTo(0.2);
+    expect(picker.pick(insideRay)).toBeNull();
+    expect(inner.mesh.material.side).toBe(THREE.FrontSide);
+  });
+
+  it('breaks equal-depth ties by asset ID and retains a sole selected candidate', () => {
+    scene = new THREE.Group();
+    const onSelect = vi.fn();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, selectionMode: 'cycle', onSelect});
+    for (const id of ['z', 'a', 'm']) {
+      const {root, content} = makeAsset(-2);
+      picker.registerAsset(id, root, content);
+    }
+    const controller = makeController();
+    const ray = picker.rayFromController(controller);
+    expect(picker.collectSelectionHits(ray).map((hit) => hit.assetId)).toEqual(['a', 'm', 'z']);
+    picker.unregisterAsset('m');
+    picker.unregisterAsset('z');
+    picker.setSelectedAsset('a');
+    expect(picker.updateHover(controller)).toBe('a');
+    picker.beginSelection(controller);
+    picker.endSelection(controller, {released: true});
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(picker.selectedAssetId).toBe('a');
+  });
+
+  it('opens a chooser only after a multi-asset click and selects directly for one hit', () => {
+    scene = new THREE.Group();
+    const onChoose = vi.fn();
+    const onSelect = vi.fn();
+    picker = new WorkspaceAssetInteractionController({
+      sceneRoot: scene, selectionMode: 'chooser', outlinesEnabled: false, onChoose, onSelect,
+    });
+    const front = makeAsset(-2);
+    const back = makeAsset(-3);
+    picker.registerAsset('front', front.root, front.content);
+    picker.registerAsset('back', back.root, back.content);
+    const controller = makeController();
+    expect(picker.updateHover(controller)).toBe('front');
+    expect(onChoose).not.toHaveBeenCalled();
+    picker.beginSelection(controller);
+    picker.endSelection(controller, {released: false});
+    expect(onChoose).not.toHaveBeenCalled();
+    picker.beginSelection(controller);
+    picker.endSelection(controller, {released: true});
+    expect(onChoose).toHaveBeenCalledExactlyOnceWith(['front', 'back'], controller);
+    expect(onSelect).not.toHaveBeenCalled();
+    picker.unregisterAsset('back');
+    picker.updateHover(controller);
+    picker.beginSelection(controller);
+    expect(picker.endSelection(controller, {released: true})).toBe('front');
+  });
+
+  it('prioritizes a nearby surface over the ray and commits only on release', () => {
+    scene = new THREE.Group();
+    const onSelect = vi.fn();
+    picker = new WorkspaceAssetInteractionController({
+      sceneRoot: scene, selectionMode: 'near', nearFieldTolerance: 0.035, outlinesEnabled: false, onSelect,
+    });
+    const front = makeAsset(-2);
+    const near = makeAsset(-3);
+    scene.add(front.root, near.root);
+    picker.registerAsset('front', front.root, front.content);
+    picker.registerAsset('near', near.root, near.content);
+    const controller = makeController();
+    const point = new THREE.Vector3(0.22, 0, -3);
+    expect(picker.updateHover(controller, {nearPoint: point})).toBe('near');
+    expect(picker.getHoverDistance(controller)).toBeNull();
+    expect(onSelect).not.toHaveBeenCalled();
+    picker.beginSelection(controller, {nearPoint: point});
+    expect(picker.endSelection(controller, {released: false})).toBeNull();
+    picker.beginSelection(controller, {nearPoint: point});
+    expect(picker.endSelection(controller, {released: true})).toBe('near');
+    expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(0.24, 0, -3)})).toBe('near');
+    expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(0.25, 0, -3)})).toBe('front');
+    expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(0.24, 0, -3)})).toBe('front');
+    expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(1, 0, 0)})).toBe('front');
+    expect(picker.updateHover(controller, {nearPoint: point, nearestOnly: true})).toBe('front');
+  });
+
+  it('uses displayed surfaces and world-space tolerance for near targeting', () => {
+    const asset = makeAsset(-2);
+    asset.root.scale.set(2, 1, 0.5);
+    const assets = new Map([['asset', {assetId: 'asset', content: asset.content}]]);
+    expect(findNearFieldAsset(assets, new THREE.Vector3(0.42, 0, -1), 0.03)?.assetId).toBe('asset');
+    expect(findNearFieldAsset(assets, new THREE.Vector3(0.45, 0, -1), 0.03)).toBeNull();
+    asset.mesh.visible = false;
+    expect(findNearFieldAsset(assets, new THREE.Vector3(0.42, 0, -1), 0.03)).toBeNull();
+  });
+
+  it('keeps chooser snapshots stable and disposes owned resources on cancel', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, outlinesEnabled: false});
+    const front = makeAsset(-2);
+    const back = makeAsset(-3);
+    scene.add(front.root, back.root);
+    picker.registerAsset('front', front.root, front.content);
+    picker.registerAsset('back', back.root, back.content);
+    const chooser = new WorkspaceAssetChooser(scene, 300);
+    const controller = makeController();
+    const ray = picker.rayFromController(controller)!;
+    expect(chooser.open(['front', 'back'], picker.assets, ray)).toBe(true);
+    const group = chooser.group!;
+    const tile = chooser.targets[1];
+    const point = tile.getWorldPosition(new THREE.Vector3());
+    const choiceRay = new THREE.Ray(new THREE.Vector3(), point.normalize());
+    chooser.begin(controller, choiceRay);
+    expect(chooser.end(controller, choiceRay, true)).toEqual({assetId: 'back'});
+    const pose = group.matrixWorld.clone();
+    back.root.position.x = 10;
+    expect(group.matrixWorld.equals(pose)).toBe(true);
+    const disposed = vi.fn();
+    tile.geometry.addEventListener('dispose', disposed);
+    chooser.close();
+    expect(disposed).toHaveBeenCalledOnce();
+    expect(chooser.group).toBeNull();
+    expect(picker.selectedAssetId).toBeNull();
+    expect(back.root.position.x).toBe(10);
   });
 
   it('selects the hovered asset on pinch release even if the aim ray shifts', () => {
@@ -409,21 +921,200 @@ describe('SAM3D workspace object interaction foundation', () => {
     picker = new WorkspaceAssetInteractionController({sceneRoot: scene});
     const asset = makeAsset(-2);
     picker.registerAsset('mug', asset.root, asset.content);
-    const visual = scene.children.find(
-      (child) => child.userData.isWorkspaceAssetSelectionVisual
-    ) as THREE.BoxHelper;
     const controller = makeController();
 
     picker.updateHover(controller);
-    expect(visual.visible).toBe(true);
-    expect((visual.material as THREE.LineBasicMaterial).color.getHex()).toBe(0xfbbf24);
+    const outline = picker.outline.assets.get('mug')!;
+    const visuals = outline.meshes[0].instances[0];
+    const color = () => visuals[1].material.uniforms.outlineColor.value.getHex();
+    expect(outline.group.visible).toBe(true);
+    expect(color()).toBe(0xfbbf24);
+    expect(visuals[0].material.depthFunc).toBe(THREE.GreaterDepth);
+    expect(visuals[1].material.depthFunc).toBe(THREE.LessEqualDepth);
     picker.setSelectedAsset('mug');
-    expect((visual.material as THREE.LineBasicMaterial).color.getHex()).toBe(0x22d3ee);
+    expect(color()).toBe(0x22d3ee);
     picker.setPaintingAsset('mug');
-    expect((visual.material as THREE.LineBasicMaterial).color.getHex()).toBe(0xf97316);
+    expect(color()).toBe(0xf97316);
     picker.updateHover(controller, {blocked: true});
     picker.setPaintingAsset(null);
-    expect(visual.visible).toBe(true); // Selection remains visible after hover leaves.
+    expect(outline.group.visible).toBe(true);
+    expect(color()).toBe(0x22d3ee);
+  });
+
+  it.each(['hull', 'mesh'])('follows displayed geometry and transforms without picking %s outlines', (mode) => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, outlineOptions: {geometry: mode}});
+    const asset = makeAsset(-2);
+    scene.add(asset.root);
+    picker.registerAsset('mug', asset.root, asset.content);
+    picker.setSelectedAsset('mug');
+    const outline = picker.outline.assets.get('mug')!;
+    const original = outline.meshes[0];
+    const geometry = original.edges.geometry;
+    if (mode === 'hull') expect(original.source.geometry.attributes.position.count).toBe(8);
+    else expect(original.source).toBe(asset.mesh);
+    const disposed = vi.fn();
+    geometry.addEventListener('dispose', disposed);
+    asset.root.position.x = 2;
+    picker.refreshVisuals();
+    scene.updateMatrixWorld(true);
+    const expectedTransform = mode === 'hull' ? asset.content.matrixWorld : asset.mesh.matrixWorld;
+    expect(original.instances[0][1].matrixWorld.elements).toEqual(expectedTransform.elements);
+    const raycaster = new THREE.Raycaster(new THREE.Vector3(2, 0, 0), new THREE.Vector3(0, 0, -1));
+    expect(raycaster.intersectObject(picker.outline.root, true)).toHaveLength(0);
+
+    asset.mesh.visible = false;
+    const kept = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), new THREE.MeshBasicMaterial());
+    asset.content.add(kept);
+    picker.refreshVisuals();
+    expect(disposed).toHaveBeenCalledOnce();
+    const keptOutline = picker.outline.assets.get('mug')!;
+    expect(keptOutline.sources.map((part) => part.source)).toEqual([kept]);
+    const keptGeometry = keptOutline.meshes[0].edges.geometry;
+    const keptDisposed = vi.fn();
+    keptGeometry.addEventListener('dispose', keptDisposed);
+    picker.unregisterAsset('mug');
+    expect(keptDisposed).toHaveBeenCalledOnce();
+    expect(picker.outline.assets.size).toBe(0);
+    kept.geometry.dispose();
+    (kept.material as THREE.Material).dispose();
+  });
+
+  it('caches a single hull across hover changes and disposes it on removal', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene});
+    const root = new THREE.Group();
+    const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), new THREE.MeshBasicMaterial());
+    root.add(sphere);
+    picker.registerAsset('sphere', root, root);
+    picker.setSelectedAsset('sphere');
+    const entry = picker.outline.assets.get('sphere')!;
+    const geometry = entry.meshes[0].edges.geometry;
+    const normal = new THREE.Vector3();
+    for (let i = 0; i < geometry.instanceCount; i++) {
+      expect(normal.fromBufferAttribute(geometry.attributes.faceNormalB, i).lengthSq()).toBeGreaterThan(0);
+    }
+    const disposed = vi.fn();
+    geometry.addEventListener('dispose', disposed);
+    picker.setSelectedAsset(null);
+    expect(entry.group.visible).toBe(false);
+    expect(disposed).not.toHaveBeenCalled();
+    picker.setSelectedAsset('sphere');
+    expect(picker.outline.assets.get('sphere')).toBe(entry);
+    picker.unregisterAsset('sphere');
+    expect(disposed).toHaveBeenCalledOnce();
+    expect(picker.outline.assets.size).toBe(0);
+    sphere.geometry.dispose();
+    (sphere.material as THREE.Material).dispose();
+  });
+
+  it('uses only displayed indexed triangles when building a kept-only hull', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene});
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      0, 0, 0, 1, 0, 0, 0, 1, 0, 100, 100, 100,
+    ], 3));
+    geometry.setIndex([0, 1, 2]);
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial());
+    scene.add(mesh);
+    picker.registerAsset('kept', mesh, mesh);
+    const entry = picker.outline.assets.get('kept')!;
+    entry.hull.mesh.geometry.computeBoundingBox();
+    expect(entry.hull.mesh.geometry.boundingBox!.max.x).toBe(1);
+    expect(entry.hull.mesh.geometry.boundingBox!.max.z).toBe(0);
+
+    geometry.setIndex([0, 1, 3]);
+    picker.prepareOutline('kept');
+    expect(picker.outline.assets.get('kept')).not.toBe(entry);
+    mesh.geometry.dispose();
+    (mesh.material as THREE.Material).dispose();
+  });
+
+  it('bypasses all outline resources while retaining selection when disabled', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, outlinesEnabled: false});
+    const asset = makeAsset(-2);
+    scene.add(asset.root);
+    picker.registerAsset('mug', asset.root, asset.content);
+    picker.prepareOutline('mug');
+    const controller = makeController();
+    expect(picker.updateHover(controller)).toBe('mug');
+    picker.beginSelection(controller);
+    expect(picker.endSelection(controller, {released: true})).toBe('mug');
+    picker.refreshVisuals();
+    expect(picker.outline).toBeNull();
+    expect(scene.getObjectByName('WorkspaceAssetOutlines')).toBeUndefined();
+  });
+
+  it('caches unoutlineable geometry until its displayed source changes', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene});
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      0, 0, 0, 1, 0, 0, 2, 0, 0,
+    ], 3));
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial());
+    scene.add(mesh);
+    picker.registerAsset('line', mesh, mesh);
+    const empty = picker.outline.emptyAssets.get('line');
+    expect(empty).toBeDefined();
+    picker.setSelectedAsset('line');
+    picker.refreshVisuals();
+    expect(picker.outline.emptyAssets.get('line')).toBe(empty);
+    picker.unregisterAsset('line');
+    expect(picker.outline.emptyAssets.has('line')).toBe(false);
+    geometry.dispose();
+    (mesh.material as THREE.Material).dispose();
+  });
+
+  it('projects outlines with standard materials for the WebGPU fallback', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, outlineOptions: {useWebGPU: true}});
+    const asset = makeAsset(-2);
+    scene.add(asset.root);
+    picker.registerAsset('mug', asset.root, asset.content);
+    picker.setSelectedAsset('mug');
+    scene.updateMatrixWorld(true);
+    const visual = picker.outline.assets.get('mug')!.meshes[0].instances[0][1];
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+    camera.updateMatrixWorld(true);
+    const renderer = {getDrawingBufferSize: (target: THREE.Vector2) => target.set(800, 800)};
+    visual.onBeforeRender(renderer, scene, camera, visual.geometry, visual.material);
+    expect(visual.material.isMeshBasicMaterial).toBe(true);
+    expect(visual.geometry.drawRange.count).toBeGreaterThan(0);
+  });
+
+  it.each(['hull', 'mesh'])('updates %s outlines when geometry deforms or changes', (mode) => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({
+      sceneRoot: scene, outlineOptions: {geometry: mode, widthPx: 3, occludedOpacity: 0},
+    });
+    const geometry = new THREE.PlaneGeometry(1, 1);
+    const target = geometry.attributes.position.clone();
+    for (let i = 0; i < target.count; i++) target.setZ(i, 0.5);
+    geometry.morphAttributes.position = [target];
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial());
+    scene.add(mesh);
+    picker.registerAsset('plane', mesh, mesh);
+    picker.setSelectedAsset('plane');
+    const entry = picker.outline.assets.get('plane')!;
+    const original = entry.meshes[0];
+    const disposed = vi.fn();
+    original.edges.geometry.addEventListener('dispose', disposed);
+    mesh.morphTargetInfluences![0] = 1;
+    picker.refreshVisuals();
+    expect(original.edges.geometry.attributes.edgeStart.getZ(0)).toBeCloseTo(0.5);
+    expect(original.instances[0][0].material.visible).toBe(false);
+    expect(original.instances[0][1].material.uniforms.widthPx.value).toBe(3);
+
+    mesh.geometry = new THREE.PlaneGeometry(0.5, 0.5);
+    picker.refreshVisuals();
+    expect(disposed).toHaveBeenCalledOnce();
+    expect(picker.outline.assets.get('plane')!.meshes[0]).not.toBe(original);
+    geometry.dispose();
+    mesh.geometry.dispose();
+    (mesh.material as THREE.Material).dispose();
   });
 
   it('round-trips the authored root transform through the persisted matrix', () => {

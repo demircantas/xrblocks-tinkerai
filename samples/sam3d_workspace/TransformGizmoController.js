@@ -112,23 +112,11 @@ export class TransformGizmoController {
     return !!this.activeInteraction;
   }
 
-  isControllerNearActiveTarget(controller, distanceMultiplier = 1.3) {
-    if (!this.enabled || !this.target || !controller) {
-      return false;
-    }
-
-    controller.updateMatrixWorld(true);
-    controller.getWorldPosition(this.pointerWorldPosition);
-    const baseRadius = Math.max(this.root.scale.x || 0, MIN_GIZMO_RADIUS);
-    const suppressionRadius = baseRadius * Math.max(distanceMultiplier, 1);
-    return this.pointerWorldPosition.distanceTo(this.targetWorldPosition) <= suppressionRadius;
-  }
-
-  onSelectStart(event) {
+  onSelectStart(event, {competingAsset = false} = {}) {
     if (!this.enabled || !this.target || this.activeInteraction) return false;
     const controller = event.source.controller;
     if (!isTransformSourceHeld(controller)) return false;
-    const hit = this.findHandleHit(event, controller);
+    const hit = this.findHandleHit(event, controller, competingAsset);
     if (!hit) return false;
 
     const interaction = this.beginInteraction(hit, controller);
@@ -315,7 +303,7 @@ export class TransformGizmoController {
       target;
   }
 
-  findHandleHit(event, controller) {
+  findHandleHit(event, controller, competingAsset) {
     const controllerId = xb.user.controllers.indexOf(controller);
     const intersection = event.intersection || (controllerId >= 0
       ? xb.user.getRayIntersection(controllerId)
@@ -336,13 +324,13 @@ export class TransformGizmoController {
     }
 
     if (xb.core.renderer?.xr?.isPresenting) {
-      return this.findHandleByProximity(controller);
+      return this.findHandleByProximity(controller, competingAsset);
     }
 
     return null;
   }
 
-  findHandleByProximity(controller) {
+  findHandleByProximity(controller, competingAsset = false) {
     controller.updateMatrixWorld(true);
     const controllerWorld = controller.getWorldPosition(this.pointerWorldPosition).clone();
     let bestHit = null;
@@ -365,7 +353,8 @@ export class TransformGizmoController {
         }
       } else if (handle.type === 'move') {
         score = localPoint.length();
-        if (score <= DIRECT_GRAB_SPHERE_THRESHOLD) {
+        const radius = competingAsset ? MOVE_HANDLE_RADIUS : DIRECT_GRAB_SPHERE_THRESHOLD;
+        if (score <= radius) {
           hitPointLocal = new THREE.Vector3(0, 0, 0);
         }
       } else if (handle.type === 'scale') {
@@ -391,6 +380,17 @@ export class TransformGizmoController {
     }
 
     return bestHit;
+  }
+
+  containsMoveHandlePoint(point, tolerance = 0) {
+    if (!point || !this.enabled || !this.root.visible) return false;
+    const handle = this.handles.find((mesh) => mesh.visible && mesh.userData?.transformHandle?.type === 'move');
+    if (!handle) return false;
+    handle.updateWorldMatrix(true, false);
+    const local = handle.worldToLocal(point.clone());
+    const scale = handle.getWorldScale(new THREE.Vector3());
+    const minScale = Math.min(Math.abs(scale.x), Math.abs(scale.y), Math.abs(scale.z));
+    return minScale > 0 && local.length() <= MOVE_HANDLE_RADIUS + tolerance / minScale;
   }
 
   beginInteraction(hit, controller) {

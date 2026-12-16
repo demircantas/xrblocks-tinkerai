@@ -1,0 +1,73 @@
+import * as THREE from 'three';
+
+/** Finds the closest displayed surface within a world-space hand tolerance. */
+export function findNearFieldAsset(assets, point, tolerance, previousId, exitPadding = 0) {
+  if (!point || !Number.isFinite(tolerance) || tolerance <= 0) return null;
+  const bounds = new THREE.Box3();
+  const triangle = new THREE.Triangle();
+  const closest = new THREE.Vector3();
+  const matrix = new THREE.Matrix4();
+  const instanceMatrix = new THREE.Matrix4();
+  let best = null;
+  let distance = Infinity;
+
+  for (const {assetId, content} of assets.values()) {
+    const limit = tolerance + (assetId === previousId ? exitPadding : 0);
+    content.updateWorldMatrix(true, true);
+    if (!isVisible(content)) continue;
+    content.traverseVisible((mesh) => {
+      if (!mesh.isMesh || !mesh.geometry?.attributes.position ||
+          !mesh.material || isHelper(mesh, content)) return;
+      if (mesh.isSkinnedMesh) mesh.updateMatrixWorld(true);
+      for (let instance = 0; instance < (mesh.isInstancedMesh ? mesh.count : 1); instance++) {
+        matrix.copy(mesh.matrixWorld);
+        if (mesh.isInstancedMesh) {
+          mesh.getMatrixAt(instance, instanceMatrix);
+          matrix.multiply(instanceMatrix);
+        }
+        const geometry = mesh.geometry;
+        // Animated bounds can differ from the bind pose.
+        if (!mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.length) {
+          if (!geometry.boundingBox) geometry.computeBoundingBox();
+          bounds.copy(geometry.boundingBox).applyMatrix4(matrix).expandByScalar(Math.min(limit, distance));
+          if (!bounds.containsPoint(point)) continue;
+        }
+        const index = geometry.index;
+        const count = index?.count ?? geometry.attributes.position.count;
+        const range = geometry.drawRange;
+        const groups = Array.isArray(mesh.material)
+          ? geometry.groups.filter((group) => mesh.material[group.materialIndex]?.visible !== false && mesh.material[group.materialIndex])
+          : mesh.material?.visible !== false ? [{start: 0, count}] : [];
+        for (const group of groups) {
+          const start = Math.max(0, range.start, group.start);
+          const end = Math.min(count, range.start + range.count, group.start + group.count);
+          for (let i = start; i + 2 < end; i += 3) {
+            mesh.getVertexPosition(index ? index.getX(i) : i, triangle.a).applyMatrix4(matrix);
+            mesh.getVertexPosition(index ? index.getX(i + 1) : i + 1, triangle.b).applyMatrix4(matrix);
+            mesh.getVertexPosition(index ? index.getX(i + 2) : i + 2, triangle.c).applyMatrix4(matrix);
+            triangle.closestPointToPoint(point, closest);
+            const candidateDistance = closest.distanceTo(point);
+            if (candidateDistance > limit || candidateDistance > distance ||
+                (candidateDistance === distance && best && assetId >= best.assetId)) continue;
+            distance = candidateDistance;
+            best = {assetId, distance, point: closest.clone(), nearField: true};
+          }
+        }
+      }
+    });
+  }
+  return best;
+}
+
+function isVisible(object) {
+  for (let current = object; current; current = current.parent) if (!current.visible) return false;
+  return true;
+}
+
+function isHelper(object, root) {
+  for (let current = object; current; current = current.parent) {
+    if (current.userData?.isModelViewerHelper || current.userData?.isWorkspaceAssetSelectionVisual) return true;
+    if (current === root) break;
+  }
+  return false;
+}
