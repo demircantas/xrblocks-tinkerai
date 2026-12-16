@@ -349,13 +349,16 @@ describe('SAM3D workspace gesture routing', () => {
     expect(scene.activeAssetId).toBe('other');
   });
 
-  it('paints the active front asset when cycling would highlight the one behind', () => {
+  it('paints the active front asset when dragging across a stack that can cycle', () => {
     const {scene, left, start, end} = makeInteractionScene();
     const picker = scene.assetInteractionController;
     picker.selectionMode = 'cycle';
     left.position.set(0, 0, 0);
     expect(picker.updateHover(left)).toBe('other');
-    const paint = {getDrawMode: () => true, onSelectStart: vi.fn(), onSelectEnd: vi.fn()};
+    const paint = {
+      getDrawMode: () => true, onSelectStart: vi.fn(), onSelectEnd: vi.fn(), cancelStroke: vi.fn(),
+      strokeWorldPoints: [new THREE.Vector3(), new THREE.Vector3(0.03, 0, 0)],
+    };
     scene.selectionController = paint;
     scene.isSelectionMode = true;
     start(left);
@@ -364,7 +367,82 @@ describe('SAM3D workspace gesture routing', () => {
     expect(paint.onSelectEnd).toHaveBeenCalledOnce();
     expect(scene.activeAssetId).toBe('mug');
     scene.updateAssetHover();
-    expect(picker.getHoveredAssetId(left)).toBe('mug');
+    expect(picker.getHoveredAssetId(left)).toBe('other');
+  });
+
+  it.each(['cycle', 'chooser', 'near'] as const)('uses %s for short, stationary pinches in Paint mode', (mode) => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    picker.selectionMode = mode;
+    picker.nearFieldEnabled = mode === 'near';
+    const paint = {
+      getDrawMode: () => true, onSelectStart: vi.fn(), onSelectEnd: vi.fn(), cancelStroke: vi.fn(),
+      strokeWorldPoints: [new THREE.Vector3()],
+    };
+    scene.selectionController = paint;
+    scene.isSelectionMode = true;
+    left.position.set(0, 0, 0);
+    vi.spyOn(scene, 'getNearFieldPoint').mockReturnValue(mode === 'near' ? new THREE.Vector3(0.19, 0, -3) : null);
+    const onSelect = vi.fn();
+    picker.onSelect = onSelect;
+    scene.updateAssetHover();
+    expect(picker.getHoveredAssetId(left)).toBe(mode === 'chooser' ? 'mug' : 'other');
+    start(left);
+    end(left);
+    expect(paint.cancelStroke).toHaveBeenCalledOnce();
+    expect(paint.onSelectEnd).not.toHaveBeenCalled();
+    if (mode === 'chooser') {
+      expect(scene.assetChooser.group).toBeTruthy();
+      expect(onSelect).not.toHaveBeenCalled();
+      const tile = scene.assetChooser.targets[1];
+      const direction = tile.getWorldPosition(new THREE.Vector3()).normalize();
+      left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+      start(left);
+      end(left);
+      expect(scene.assetChooser.group).toBeNull();
+    }
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('other');
+  });
+
+  it('paints on a held pinch after the chooser click expires', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    picker.selectionMode = 'chooser';
+    const paint = {
+      getDrawMode: () => true, onSelectStart: vi.fn(), onSelectEnd: vi.fn(), cancelStroke: vi.fn(),
+      strokeWorldPoints: [new THREE.Vector3()],
+    };
+    scene.selectionController = paint;
+    left.position.set(0, 0, 0);
+    let now = 100;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    start(left);
+    now += picker.clickDurationMs + 1;
+    picker.updatePendingSelections();
+    end(left);
+    expect(paint.onSelectEnd).toHaveBeenCalledOnce();
+    expect(scene.assetChooser.group).toBeNull();
+    expect(scene.activeAssetId).toBe('mug');
+  });
+
+  it('cancels a provisional Paint mode pinch when the asset view changes', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    const picker = scene.assetInteractionController;
+    const paint = {
+      getDrawMode: () => true, onSelectStart: vi.fn(), onSelectEnd: vi.fn(), cancelStroke: vi.fn(),
+    };
+    scene.selectionController = paint;
+    const onSelect = vi.fn();
+    picker.onSelect = onSelect;
+    left.position.set(0, 0, 0);
+    start(left);
+    expect(scene.paintSelectionCandidates.has(left)).toBe(true);
+    scene.setAssetViewMode('other', 'kept-only');
+    expect(scene.paintSelectionCandidates.has(left)).toBe(false);
+    expect(paint.cancelStroke).toHaveBeenCalledOnce();
+    end(left);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(scene.activeAssetId).toBe('mug');
   });
 
   it.each(['mode change', 'XR exit', 'tracking loss', 'asset removal'])(
@@ -454,6 +532,7 @@ describe('SAM3D workspace gesture routing', () => {
       getDrawMode: () => true,
       onSelectStart: vi.fn(),
       onSelectEnd: vi.fn(),
+      cancelStroke: vi.fn(),
     };
     scene.isSelectionMode = true;
     scene.selectionController = paint;
@@ -477,7 +556,8 @@ describe('SAM3D workspace gesture routing', () => {
     expect(scene.assetInteractionController.selectionCandidates.has(left)).toBe(true);
     end(left);
     expect(onSelect).toHaveBeenCalledExactlyOnceWith('other');
-    expect(paint.onSelectStart).toHaveBeenCalledOnce();
+    expect(paint.onSelectStart).toHaveBeenCalledTimes(2);
+    expect(paint.cancelStroke).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -676,10 +756,10 @@ describe('SAM3D workspace object interaction foundation', () => {
     expect(near.root.xb?.pointerEvents).toBe('none');
   });
 
-  it('skips hidden full meshes before raycasting Paint mode hover', () => {
+  it.each(['nearest', 'cycle', 'chooser'])('skips hidden full meshes when raycasting in %s mode', (selectionMode) => {
     scene = new THREE.Group();
     picker = new WorkspaceAssetInteractionController({
-      sceneRoot: scene, outlinesEnabled: false, selectionMode: 'cycle',
+      sceneRoot: scene, outlinesEnabled: false, selectionMode,
     });
     const hidden = makeAsset(-2);
     const hiddenRaycast = vi.spyOn(hidden.mesh, 'raycast');
@@ -689,7 +769,7 @@ describe('SAM3D workspace object interaction foundation', () => {
     picker.registerAsset('kept', kept.root, kept.content);
     const neighbor = makeAsset(-4);
     picker.registerAsset('neighbor', neighbor.root, neighbor.content);
-    expect(picker.updateHover(makeController(), {nearestOnly: true})).toBe('kept');
+    expect(picker.updateHover(makeController())).toBe('kept');
     expect(hiddenRaycast).not.toHaveBeenCalled();
   });
 
@@ -790,6 +870,40 @@ describe('SAM3D workspace object interaction foundation', () => {
     expect(picker.endSelection(controller, {released: true})).toBe('front');
   });
 
+  it.each(['cycle', 'chooser'] as const)('uses %s for stacked hits even when the hand is inside an asset', (mode) => {
+    scene = new THREE.Group();
+    const onChoose = vi.fn();
+    picker = new WorkspaceAssetInteractionController({
+      sceneRoot: scene, selectionMode: mode, nearFieldEnabled: true, outlinesEnabled: false, onChoose,
+    });
+    const front = makeAsset(-2);
+    const back = makeAsset(-3);
+    picker.registerAsset('front', front.root, front.content);
+    picker.registerAsset('back', back.root, back.content);
+    picker.setSelectedAsset('front');
+    const controller = makeController(-2);
+    const nearPoint = new THREE.Vector3(0.19, 0, -2);
+    expect(findNearFieldAsset(picker.assets, nearPoint, 0.035)?.assetId).toBe('front');
+    const expected = mode === 'cycle' ? 'back' : 'front';
+
+    expect(picker.beginSelection(controller, {nearPoint})).toBe(expected);
+    expect(picker.selectionCandidates.get(controller)?.nearField).toBe(false);
+    picker.cancelSelection(controller);
+    expect(picker.updateHover(controller, {nearPoint})).toBe(expected);
+    expect(picker.beginSelection(controller, {nearPoint})).toBe(expected);
+    if (mode === 'cycle') {
+      expect(picker.endSelection(controller, {released: true})).toBe('back');
+      expect(onChoose).not.toHaveBeenCalled();
+    } else {
+      expect(picker.endSelection(controller, {released: true})).toBeNull();
+      expect(onChoose).toHaveBeenCalledExactlyOnceWith(['front', 'back'], controller);
+    }
+
+    front.mesh.position.x = 1;
+    expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(1.19, 0, -2)})).toBe('front');
+    expect(picker.getHoverDistance(controller)).toBeNull();
+  });
+
   it('prioritizes a nearby surface over the ray and commits only on release', () => {
     scene = new THREE.Group();
     const onSelect = vi.fn();
@@ -814,7 +928,6 @@ describe('SAM3D workspace object interaction foundation', () => {
     expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(0.25, 0, -3)})).toBe('front');
     expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(0.24, 0, -3)})).toBe('front');
     expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(1, 0, 0)})).toBe('front');
-    expect(picker.updateHover(controller, {nearPoint: point, nearestOnly: true})).toBe('front');
   });
 
   it('uses displayed surfaces and world-space tolerance for near targeting', () => {

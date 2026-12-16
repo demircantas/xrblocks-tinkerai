@@ -29,7 +29,6 @@ export class WorkspaceAssetInteractionController {
     this.selectionCandidates = new Map();
     this.hoveredByController = new Map();
     this.hoverHitsByController = new Map();
-    this.choiceHitsByController = new Map();
     this.selectedAssetId = null;
     this.paintingAssetId = null;
     this._origin = new THREE.Vector3();
@@ -61,8 +60,8 @@ export class WorkspaceAssetInteractionController {
     for (const [controller, pending] of this.selectionCandidates) {
       if (pending.assetId === assetId) this.selectionCandidates.delete(controller);
     }
-    for (const [controller, choices] of this.choiceHitsByController) {
-      this.choiceHitsByController.set(controller, choices.filter((hit) => hit.assetId !== assetId));
+    for (const hit of this.hoverHitsByController.values()) {
+      if (hit.choices) hit.choices = hit.choices.filter((choice) => choice.assetId !== assetId);
     }
     this.refreshVisuals();
   }
@@ -80,30 +79,22 @@ export class WorkspaceAssetInteractionController {
     return new THREE.Ray(this._origin.clone(), this._direction.clone());
   }
 
-  pickFromController(controller) {
-    return this.pick(this.rayFromController(controller));
-  }
-
-  beginSelection(controller, {blocked = false, nearestOnly = false, nearPoint = null} = {}) {
+  beginSelection(controller, {blocked = false, nearPoint = null} = {}) {
     if (!controller) return null;
     this.cancelSelection(controller);
     if (blocked) return null;
     // Pinch acts on the object the user was already hovering. Sampling the
     // ray again at pinch start/end is unstable on tracked hands because the
     // pinch pose can move the aim ray slightly off a small model.
-    const cachedHit = this.hoverHitsByController.get(controller);
-    const nearHit = !nearestOnly && this.nearFieldEnabled && !this.hoveredByController.has(controller)
-      ? findNearFieldAsset(this.assets, nearPoint, this.nearFieldTolerance) : null;
-    const chooser = !nearestOnly && this.selectionMode === 'chooser' && !nearHit && !cachedHit?.nearField;
-    const choices = chooser ? this.choiceHitsByController.get(controller) ||
-      this.collectSelectionHits(this.rayFromController(controller)) : null;
-    const candidate = choices ? choices[0]?.assetId : this.hoveredByController.get(controller) || nearHit?.assetId ||
-      this.getSelectionHit(this.rayFromController(controller), nearestOnly)?.assetId;
+    const cachedAssetId = this.hoveredByController.get(controller);
+    const hit = cachedAssetId ? this.hoverHitsByController.get(controller) :
+      this.getSelectionHit(this.rayFromController(controller), {nearPoint});
+    const candidate = cachedAssetId || hit?.assetId;
     if (candidate) {
       this.selectionCandidates.set(controller, {
         assetId: candidate,
-        choices,
-        nearField: !nearestOnly && !!(nearHit || cachedHit?.nearField),
+        choices: hit?.choices,
+        nearField: !!hit?.nearField,
         startedAt: performance.now(),
         inputSource: controller.inputSource,
       });
@@ -149,30 +140,16 @@ export class WorkspaceAssetInteractionController {
     this.selectionCandidates.clear();
   }
 
-  updateHover(controller, {blocked = false, nearestOnly = false, nearPoint = null} = {}) {
+  updateHover(controller, {blocked = false, nearPoint = null} = {}) {
     if (!controller) return null;
     const previous = this.hoveredByController.get(controller) || null;
     if (!blocked && previous && this.selectionCandidates.get(controller)?.assetId === previous) {
       return previous;
     }
-    const ray = this.rayFromController(controller);
-    let hit = null;
     const previousNear = this.hoverHitsByController.get(controller)?.nearField ? previous : null;
-    const nearHit = !blocked && !nearestOnly && this.nearFieldEnabled
-      ? findNearFieldAsset(this.assets, nearPoint, this.nearFieldTolerance, previousNear, this.nearFieldExitPadding)
-      : null;
-    if (nearHit) {
-      this.choiceHitsByController.delete(controller);
-      hit = nearHit;
-    } else if (!blocked && !nearestOnly && this.selectionMode === 'chooser') {
-      const choices = this.collectSelectionHits(ray);
-      if (choices.length) this.choiceHitsByController.set(controller, choices);
-      else this.choiceHitsByController.delete(controller);
-      hit = choices[0] || null;
-    } else {
-      this.choiceHitsByController.delete(controller);
-      hit = blocked ? null : this.getSelectionHit(ray, nearestOnly);
-    }
+    const hit = blocked ? null : this.getSelectionHit(this.rayFromController(controller), {
+      nearPoint, previousNear,
+    });
     const assetId = hit?.assetId || null;
     if (assetId) this.hoveredByController.set(controller, assetId);
     else this.hoveredByController.delete(controller);
@@ -192,7 +169,6 @@ export class WorkspaceAssetInteractionController {
   }
 
   removeController(controller) {
-    this.choiceHitsByController.delete(controller);
     this.selectionCandidates.delete(controller);
     this.hoveredByController.delete(controller);
     this.hoverHitsByController.delete(controller);
@@ -247,7 +223,6 @@ export class WorkspaceAssetInteractionController {
     this.selectionCandidates.clear();
     this.hoveredByController.clear();
     this.hoverHitsByController.clear();
-    this.choiceHitsByController.clear();
     this.outline?.dispose();
   }
 
@@ -269,12 +244,18 @@ export class WorkspaceAssetInteractionController {
     return nearest;
   }
 
-  getSelectionHit(ray, nearestOnly = false) {
-    if (nearestOnly || this.selectionMode !== 'cycle') return this.pickHit(ray);
-    const candidates = this.collectSelectionHits(ray);
-    if (!candidates.length) return null;
-    const selectedIndex = candidates.findIndex(({assetId}) => assetId === this.selectedAssetId);
-    return candidates[(selectedIndex + 1) % candidates.length];
+  getSelectionHit(ray, {nearPoint = null, previousNear = null} = {}) {
+    const resolvesStacks = this.selectionMode === 'cycle' || this.selectionMode === 'chooser';
+    const candidates = resolvesStacks ? this.collectSelectionHits(ray) : null;
+    // Depth cycling and the chooser resolve ray ambiguity even during near contact.
+    if (candidates?.length > 1) {
+      if (this.selectionMode === 'chooser') return {...candidates[0], choices: candidates};
+      const selectedIndex = candidates.findIndex(({assetId}) => assetId === this.selectedAssetId);
+      return candidates[(selectedIndex + 1) % candidates.length];
+    }
+    const nearHit = this.nearFieldEnabled && findNearFieldAsset(
+      this.assets, nearPoint, this.nearFieldTolerance, previousNear, this.nearFieldExitPadding);
+    return nearHit || (candidates ? candidates[0] || null : this.pickHit(ray));
   }
 
   collectSelectionHits(ray) {

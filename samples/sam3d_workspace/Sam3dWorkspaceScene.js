@@ -27,9 +27,10 @@ const POLL_INTERVAL_MS = 1000;
 const DEFAULT_PROMPT = 'Generate this coffee mug';
 const OVERLAY_ON_CAMERA = xb.getUrlParamBool('overlayOnCamera', false);
 const DEBUG_UI = xb.getUrlParamBool('debugUi', false);
+const PAINT_DRAG_DISTANCE_SQUARED = 0.015 ** 2;
 // Temporary headset comparison settings. Edit these values and reload the workspace.
 const WORKSPACE_TEST_SETTINGS = {
-  selectionMode: 'chooser', // 'near', 'chooser', 'cycle', or 'nearest'
+  selectionMode: 'cycle', // 'near', 'chooser', 'cycle', or 'nearest'
   nearFieldEnabled: true, // Also enable near targeting with chooser or cycle.
   nearFieldTolerance: 0.035, // Meters from the index fingertip to the surface.
   nearFieldExitPadding: 0.01, // Extra meters before releasing an existing near hover.
@@ -239,7 +240,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.twoHandScaleController = null;
     this.transformGizmoController = null;
     this.uiInteractionControllers = new Set();
-    this.assetSelectionControllers = new Set();
+    this.paintSelectionCandidates = new Map();
     this.twoHandScaleClaims = new Map();
     this.rockGestureRecallController = null;
     this.isSelectionMode = false;
@@ -2326,12 +2327,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
     for (const controller of activeControllers) {
       const uiIntersection = this.findFirstValidUiIntersection(controller);
       const uiTargeted = !!uiIntersection && this.isUiTargetObject(uiIntersection.object);
-      const nearPoint = this.selectionController?.getDrawMode() ? null : this.getNearFieldPoint(controller);
+      const nearPoint = this.getNearFieldPoint(controller);
       const nearGizmo = this.transformGizmoController?.containsMoveHandlePoint(
         nearPoint, WORKSPACE_TEST_SETTINGS.nearFieldTolerance);
       this.assetInteractionController.updateHover(controller, {
         blocked: uiTargeted || nearGizmo,
-        nearestOnly: this.selectionController?.getDrawMode(),
         nearPoint,
       });
     }
@@ -3521,6 +3521,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   removeAssetInstance(assetId) {
     this.assetChooser?.close();
+    for (const [source, pending] of this.paintSelectionCandidates) {
+      if (assetId === this.activeAssetId || assetId === pending.assetId) this.cancelPaintSelection(source);
+    }
     this.twoHandScaleController?.cancel(assetId);
     for (const [source, claim] of this.twoHandScaleClaims) {
       if (claim.assetId === assetId) this.twoHandScaleClaims.delete(source);
@@ -3659,10 +3662,23 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (!assetRecord) return;
 
     const normalizedMode = viewMode === 'kept-only' ? 'kept-only' : 'full';
-    if (assetId === this.activeAssetId && normalizedMode !== (assetRecord.viewMode || 'full')) {
-      this.transformGizmoController?.stopInteraction();
-      this.cancelTwoHandScale();
-      this.selectionController?.cancelStroke();
+    if (normalizedMode !== (assetRecord.viewMode || 'full')) {
+      const activeViewChanged = assetId === this.activeAssetId;
+      this.assetChooser?.close();
+      for (const [source, pending] of this.paintSelectionCandidates) {
+        if (activeViewChanged || pending.assetId === assetId) this.cancelPaintSelection(source);
+      }
+      const picker = this.assetInteractionController;
+      if (activeViewChanged) {
+        picker?.cancelPendingSelections();
+        this.transformGizmoController?.stopInteraction();
+        this.cancelTwoHandScale();
+        this.selectionController?.cancelStroke();
+      } else if (picker) {
+        for (const [source, pending] of picker.selectionCandidates) {
+          if (pending.assetId === assetId) picker.cancelSelection(source);
+        }
+      }
     }
     this.upsertAssetRecord({
       ...assetRecord,
@@ -3935,8 +3951,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   applyWorkspaceInteractionPolicy() {
     this.assetChooser?.close();
+    for (const source of this.paintSelectionCandidates.keys()) this.cancelPaintSelection(source);
     this.assetInteractionController?.cancelPendingSelections();
-    this.assetSelectionControllers.clear();
     this.transformGizmoController?.stopInteraction();
     this.cancelTwoHandScale();
     // The preview tree is visual only. The workspace picks assets itself
@@ -5080,7 +5096,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.cancelTwoHandScale();
     this.assetInteractionController?.cancelPendingSelections();
     this.uiInteractionControllers.clear();
-    this.assetSelectionControllers.clear();
+    this.paintSelectionCandidates.clear();
     this.selectionController?.setDrawMode(false);
     this.clearDevUiSwitchHold();
     this.setWorkspaceUiSuppressed(false);
@@ -5146,13 +5162,15 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (this.transformGizmoController?.containsMoveHandlePoint(nearPoint, WORKSPACE_TEST_SETTINGS.nearFieldTolerance)) return;
     if (this.selectionController?.getDrawMode()) {
       if (this.selectionController.isPinching) return;
-      // A hover from before paint mode can still name the next asset in depth.
-      if (competingAsset &&
-          this.assetInteractionController.pickFromController(controller) !== this.activeAssetId) {
-        this.assetInteractionController.beginSelection(controller, {nearestOnly: true});
-        this.assetSelectionControllers.add(controller);
-        return;
+      const picker = this.assetInteractionController;
+      const candidate = picker?.beginSelection(controller, {nearPoint});
+      const pending = picker?.selectionCandidates.get(controller);
+      if (pending && (candidate !== this.activeAssetId || pending.choices?.length > 1)) {
+        this.paintSelectionCandidates.set(controller, pending);
+      } else {
+        picker?.cancelSelection(controller);
       }
+      // Sample from the start of the pinch. The stroke stays provisional until release.
       this.selectionController.onSelectStart(event);
       return;
     }
@@ -5167,10 +5185,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   onSelecting(event) {
     if (this.assetChooser?.group) return;
-    if (
-      this.uiInteractionControllers.has(event.source.controller) ||
-      this.assetSelectionControllers.has(event.source.controller)
-    ) {
+    if (this.uiInteractionControllers.has(event.source.controller)) {
       return;
     }
     if (this.transformGizmoController?.onSelecting(event)) {
@@ -5178,6 +5193,35 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
     if (this.selectionController?.getDrawMode()) {
       this.selectionController.onSelecting(event);
+    }
+  }
+
+  cancelPaintSelection(controller) {
+    if (!this.paintSelectionCandidates.delete(controller)) return;
+    this.assetInteractionController?.cancelSelection(controller);
+    this.selectionController?.cancelStroke();
+  }
+
+  finishPaintSelection(event, pending) {
+    const controller = event.source.controller;
+    const picker = this.assetInteractionController;
+    const brush = this.selectionController;
+    if (event.reason !== 'released' || event.target !== undefined ||
+        controller.visible === false || controller.userData?.connected === false ||
+        controller.inputSource !== pending.inputSource || !picker.assets.has(pending.assetId) ||
+        (pending.nearField && !this.getNearFieldPoint(controller))) {
+      this.cancelPaintSelection(controller);
+      return;
+    }
+    this.paintSelectionCandidates.delete(controller);
+    const points = brush.strokeWorldPoints;
+    const moved = points?.some((point) => point.distanceToSquared(points[0]) >= PAINT_DRAG_DISTANCE_SQUARED);
+    if (moved || performance.now() - pending.startedAt > picker.clickDurationMs) {
+      picker.cancelSelection(controller);
+      brush.onSelectEnd(event);
+    } else {
+      brush.cancelStroke();
+      picker.endSelection(controller, {released: true});
     }
   }
 
@@ -5207,11 +5251,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (this.uiInteractionControllers.delete(controller)) {
       return;
     }
-    if (this.assetSelectionControllers.delete(controller)) {
-      this.assetInteractionController?.endSelection(controller, {
-        released: event.reason === 'released',
-        blocked: event.target !== undefined,
-      });
+    const paintSelection = this.paintSelectionCandidates.get(controller);
+    if (paintSelection) {
+      this.finishPaintSelection(event, paintSelection);
       return;
     }
     if (this.transformGizmoController?.onSelectEnd(event)) {
@@ -5246,6 +5288,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
       controller.userData?.connected !== false && input?.controllersEnabled !== false && (!input?.controllers ||
         input.controllers.includes(controller) || controller === input.mouseController ||
         controller === input.gazeController);
+    for (const [controller, pending] of this.paintSelectionCandidates) {
+      if (!isSourceAvailable(controller) || controller.inputSource !== pending.inputSource ||
+          (pending.nearField && !this.getNearFieldPoint(controller))) this.cancelPaintSelection(controller);
+    }
     this.assetInteractionController?.updatePendingSelections((controller, pending) =>
       isSourceAvailable(controller) && (!pending.nearField || !!this.getNearFieldPoint(controller))
     );
