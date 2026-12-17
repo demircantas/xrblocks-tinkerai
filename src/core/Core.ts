@@ -146,6 +146,13 @@ export class Core {
 
   /** Private interaction runtime. */
   private interaction!: Interaction;
+  private readonly interactionFrameListeners = new Set<() => void>();
+
+  /** Runs presentation callbacks after interaction resolves and before rendering. */
+  onInteractionFrame(listener: () => void): () => void {
+    this.interactionFrameListeners.add(listener);
+    return () => this.interactionFrameListeners.delete(listener);
+  }
   private reticleOptions = new ReticleOptions();
   private reticlePresenter = new ReticlePresenter(
     this.reticleOptions,
@@ -429,6 +436,7 @@ export class Core {
         this.simulatorRunning = false;
       },
       () => this.interaction.clear(),
+      () => this.interactionFrameListeners.clear(),
       () => this.uiRenderer.dispose(),
       () => this.splats.dispose(),
       () => this.input.dispose(),
@@ -1012,6 +1020,7 @@ export class Core {
     );
     this.scene.updateMatrixWorld();
     this.interaction.update(this.input.getFrame(), deltaSeconds);
+    for (const listener of this.interactionFrameListeners) listener();
     this.uiRenderer.present();
     this.splats.sync();
 

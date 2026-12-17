@@ -26,6 +26,11 @@ vi.mock('xrblocks', () => ({
   UIPanel: THREE.Group,
   UICard: THREE.Group,
   ModelViewer: class extends THREE.Group {
+    options: unknown;
+    constructor(options: unknown) {
+      super();
+      this.options = options;
+    }
     async load(url: string) {
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.4, 0.4));
       mesh.position.z = url === 'mug.glb' ? -2 : -3;
@@ -38,6 +43,8 @@ vi.mock('xrblocks', () => ({
 vi.mock('xrblocks/addons/virtualkeyboard/Keyboard.js', () => ({Keyboard: THREE.Group}));
 
 import {HitRegistry} from '../../interaction/HitRegistry.js';
+import {Reticle} from '../../interaction/reticle/Reticle.js';
+import {ControllerRayVisual} from '../../input/components/ControllerRayVisual.js';
 import {Sam3dWorkspaceScene} from '../../../samples/sam3d_workspace/Sam3dWorkspaceScene.js';
 import {WorkspaceAssetInteractionController} from '../../../samples/sam3d_workspace/WorkspaceAssetInteractionController.js';
 import {WorkspaceAssetChooser} from '../../../samples/sam3d_workspace/WorkspaceAssetChooser.js';
@@ -142,6 +149,100 @@ describe('SAM3D workspace gesture routing', () => {
   afterEach(() => {
     inputControllers.length = 0;
     vi.restoreAllMocks();
+  });
+
+  it('disables autoplay for workspace previews while preserving asset transforms', async () => {
+    const {scene} = makeInteractionScene();
+    const transform = new THREE.Matrix4().makeTranslation(1, 2, -3).toArray();
+    const root = await scene.instantiateAssetRecord({
+      assetId: 'cat', glbUrl: 'cat.glb', selections: [], viewMode: 'full', transformMatrix: transform,
+    }, {setActive: false});
+    expect(scene.assetPreviewModels.get('cat').options).toEqual({manipulation: false, autoplay: false});
+    expect(readAuthoredAssetTransform(root)).toEqual(transform);
+  });
+
+  it('keeps the XR line visible on misses and preserves hit and suppression feedback', () => {
+    const {scene, left} = makeInteractionScene();
+    const visual = new ControllerRayVisual();
+    left.add(visual);
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const uiHit = vi.spyOn(scene, 'findFirstValidUiIntersection').mockReturnValue(null);
+    scene.assetInteractionController.updateHover(left);
+    expect(scene.assetInteractionController.getHoveredAssetId(left)).toBe('other');
+    scene.updateXrUiRayVisibility();
+    expect(visual.visible).toBe(true);
+    expect(visual.scale.z).toBe(3.5);
+    uiHit.mockReturnValue({distance: 1.2});
+    scene.updateXrUiRayVisibility();
+    expect(visual.scale.z).toBe(1.2);
+    scene.gizmoUiSuppressionActive = true;
+    scene.updateXrUiRayVisibility();
+    expect(visual.visible).toBe(false);
+    scene.gizmoUiSuppressionActive = false;
+    left.visible = false;
+    scene.updateXrUiRayVisibility();
+    expect(visual.visible).toBe(false);
+  });
+
+  it('shows the UI reticle at the current hit and clears it on misses or tracking loss', () => {
+    const {scene, left} = makeInteractionScene();
+    const reticle = new Reticle();
+    Object.assign(left, {reticle});
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const object = new THREE.Group();
+    const point = new THREE.Vector3(0.2, 1, -1);
+    const uiHit = vi.spyOn(scene, 'findFirstValidUiIntersection').mockReturnValue({
+      object, point, distance: 1,
+    });
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(true);
+    expect(reticle.position.toArray()).toEqual(point.toArray());
+
+    point.x += 0.1;
+    scene.updateXrUiRayVisibility();
+    expect(reticle.position.toArray()).toEqual(point.toArray());
+    uiHit.mockReturnValueOnce(null);
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(false);
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(true);
+    left.visible = false;
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(false);
+    expect(reticle.targetObject).toBeUndefined();
+    reticle.dispose();
+  });
+
+  it('shows the reticle over card backgrounds when changing screens', () => {
+    const {scene, left} = makeInteractionScene();
+    const reticle = new Reticle();
+    Object.assign(left, {reticle});
+    left.position.set(0.1, 0, 0);
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const makePanel = (z: number) => {
+      const panel = Object.assign(new THREE.Group(), {size: {width: 0.6, height: 0.8}});
+      panel.position.z = z;
+      return panel;
+    };
+    scene.userFlowPanel = makePanel(-1);
+    scene.mainPanel = makePanel(-0.8);
+    scene.mainPanel.visible = false;
+    scene.add(scene.userFlowPanel, scene.mainPanel);
+    for (const mode of ['generate', 'segment', 'compose']) {
+      scene.userFlowMode = mode;
+      scene.updateXrUiRayVisibility();
+      expect(reticle.visible).toBe(true);
+      expect(reticle.targetObject).toBe(scene.userFlowPanel);
+      expect(reticle.position.toArray()).toEqual([0.1, 0, -1]);
+    }
+    scene.userFlowPanel.visible = false;
+    scene.mainPanel.visible = true;
+    scene.updateXrUiRayVisibility();
+    expect(reticle.targetObject).toBe(scene.mainPanel);
+    left.position.x = 0.4;
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(false);
+    reticle.dispose();
   });
 
   it('places the interface from the first valid headset pose and anchors it there', () => {
@@ -470,7 +571,17 @@ describe('SAM3D workspace gesture routing', () => {
 
   it('keeps nearby panels interactive until a transform or paint stroke owns input', () => {
     const {scene, left, right, start, end} = makeInteractionScene();
-    const panel = () => Object.assign(new THREE.Group(), {draggable: true, selectable: true});
+    // WorkspaceCard and WorkspaceButton share one backing value for both flags.
+    class Control extends THREE.Group {
+      draggable = true;
+      pointerEvents = 'auto';
+      size = {width: 4, height: 4};
+      get selectable() { return this.pointerEvents !== 'none'; }
+      set selectable(value: boolean) { this.pointerEvents = value ? 'auto' : 'none'; }
+      get ignoreReticleRaycast() { return !this.selectable; }
+      set ignoreReticleRaycast(value: boolean) { this.selectable = !value; }
+    }
+    const panel = () => new Control();
     scene.mainPanel = panel();
     scene.selectionPanel = panel();
     scene.transformPanel = panel();
@@ -478,6 +589,21 @@ describe('SAM3D workspace gesture routing', () => {
     scene.userFlowPanel = panel();
     scene.debugUiEnabled = true;
     scene.mainPanel.userData.isWorkspaceUiRoot = true;
+    const disabledButton = new Control();
+    disabledButton.selectable = false;
+    scene.mainPanel.add(disabledButton);
+    scene.mainPanel.position.z = -4;
+    for (const other of [scene.selectionPanel, scene.transformPanel, scene.libraryPanel, scene.userFlowPanel]) {
+      other.position.x = 10;
+    }
+    scene.add(scene.mainPanel);
+    const reticle = new Reticle();
+    Object.assign(left, {reticle});
+    const expectUiDot = (visible: boolean) => {
+      scene.updateXrUiRayVisibility();
+      expect(reticle.visible).toBe(visible);
+      if (visible) expect(reticle.targetObject).toBe(scene.mainPanel);
+    };
     vi.spyOn(scene, 'setDebugPanelVisibility').mockRestore();
     vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
 
@@ -486,6 +612,7 @@ describe('SAM3D workspace gesture routing', () => {
     scene.updateTransformGizmoUiSuppression();
     expect(scene.gizmoUiSuppressionActive).toBe(false);
     expect(scene.mainPanel.selectable).toBe(true);
+    expectUiDot(true);
     start(left, scene.mainPanel);
     expect(scene.twoHandScaleClaims.size).toBe(0);
     expect(scene.assetInteractionController.selectionCandidates.size).toBe(0);
@@ -499,9 +626,11 @@ describe('SAM3D workspace gesture routing', () => {
     expect(scene.twoHandScaleClaims.size).toBe(0);
     scene.updateTransformGizmoUiSuppression();
     expect(scene.mainPanel.selectable).toBe(false);
+    expectUiDot(false);
     end(left);
     scene.updateTransformGizmoUiSuppression();
     expect(scene.mainPanel.selectable).toBe(true);
+    expectUiDot(true);
 
     left.position.set(-0.2, 0, -2);
     start(left);
@@ -513,6 +642,7 @@ describe('SAM3D workspace gesture routing', () => {
     scene.updateTransformGizmoUiSuppression();
     expect(scene.mainPanel.selectable).toBe(true);
     expect(scene.mainPanel.draggable).toBe(true);
+    expectUiDot(true);
     end(right);
 
     scene.isSelectionMode = true;
@@ -521,9 +651,13 @@ describe('SAM3D workspace gesture routing', () => {
     scene.selectionController = {isPinching: true, activePinchSource: left};
     scene.updateTransformGizmoUiSuppression();
     expect(scene.mainPanel.selectable).toBe(false);
+    expectUiDot(false);
     scene.selectionController.isPinching = false;
     scene.updateTransformGizmoUiSuppression();
     expect(scene.mainPanel.selectable).toBe(true);
+    expectUiDot(true);
+    expect(disabledButton.selectable).toBe(false);
+    reticle.dispose();
   });
 
   it('preserves paint and SDK target ownership near the selected asset', () => {
@@ -901,7 +1035,7 @@ describe('SAM3D workspace object interaction foundation', () => {
 
     front.mesh.position.x = 1;
     expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(1.19, 0, -2)})).toBe('front');
-    expect(picker.getHoverDistance(controller)).toBeNull();
+    expect(picker.hoverHitsByController.get(controller)?.nearField).toBe(true);
   });
 
   it('prioritizes a nearby surface over the ray and commits only on release', () => {
@@ -918,7 +1052,7 @@ describe('SAM3D workspace object interaction foundation', () => {
     const controller = makeController();
     const point = new THREE.Vector3(0.22, 0, -3);
     expect(picker.updateHover(controller, {nearPoint: point})).toBe('near');
-    expect(picker.getHoverDistance(controller)).toBeNull();
+    expect(picker.hoverHitsByController.get(controller)?.nearField).toBe(true);
     expect(onSelect).not.toHaveBeenCalled();
     picker.beginSelection(controller, {nearPoint: point});
     expect(picker.endSelection(controller, {released: false})).toBeNull();

@@ -8,9 +8,11 @@ import {Sam3dApiClient} from './Sam3dApiClient.js';
 import {MeshSelectionController} from './MeshSelectionController.js';
 import {TransformGizmoController} from './TransformGizmoController.js';
 import {
+  DEFAULT_CONE_HALF_ANGLE_DEGREES,
   DEFAULT_SELECTION_CLICK_MS,
   WorkspaceAssetInteractionController,
 } from './WorkspaceAssetInteractionController.js';
+import {findWorkspaceCardAimHit, updateWorkspaceRayVisual} from './WorkspaceRayVisuals.js';
 import {DEFAULT_OUTLINE_OPTIONS} from './WorkspaceAssetOutline.js';
 import {WorkspaceAssetChooser} from './WorkspaceAssetChooser.js';
 import {
@@ -28,12 +30,14 @@ const DEFAULT_PROMPT = 'Generate this coffee mug';
 const OVERLAY_ON_CAMERA = xb.getUrlParamBool('overlayOnCamera', false);
 const DEBUG_UI = xb.getUrlParamBool('debugUi', false);
 const PAINT_DRAG_DISTANCE_SQUARED = 0.015 ** 2;
-// Temporary headset comparison settings. Edit these values and reload the workspace.
-const WORKSPACE_TEST_SETTINGS = {
+// Workspace interaction defaults. Change the selection mode to compare the prototypes.
+const WORKSPACE_INTERACTION_SETTINGS = {
   selectionMode: 'cycle', // 'near', 'chooser', 'cycle', or 'nearest'
   nearFieldEnabled: true, // Also enable near targeting with chooser or cycle.
   nearFieldTolerance: 0.035, // Meters from the index fingertip to the surface.
   nearFieldExitPadding: 0.01, // Extra meters before releasing an existing near hover.
+  coneHalfAngleDegrees: DEFAULT_CONE_HALF_ANGLE_DEGREES, // Angular tolerance for asset selection.
+  rayDefaultLength: 3.5, // Meters when the ray is off the UI.
   clickDurationMs: DEFAULT_SELECTION_CLICK_MS,
   outline: {
     hoverColor: DEFAULT_OUTLINE_OPTIONS.hoverColor,
@@ -272,6 +276,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.createPromptKeyboard();
     this.createSelectionController();
     this.createAssetInteractionController();
+    this.stopRayPresentation = xb.core.onInteractionFrame(() => {
+      this.updateTransformGizmoUiSuppression();
+      this.updateXrUiRayVisibility();
+    });
     this.createTwoHandScaleController();
     this.createTransformGizmoController();
     if (ENABLE_ROCK_GESTURE_RECALL) {
@@ -1226,21 +1234,25 @@ export class Sam3dWorkspaceScene extends xb.Script {
   setPanelInteractionEnabled(panel, enabled) {
     if (!panel) return;
     panel.traverse((node) => {
-      node.ignoreReticleRaycast = !enabled;
-      if (typeof node.selectable === 'boolean') {
-        if (!node.userData) {
-          node.userData = {};
-        }
-        if (enabled) {
-          if (Object.prototype.hasOwnProperty.call(node.userData, 'workspaceSelectableBeforeHide')) {
-            node.selectable = node.userData.workspaceSelectableBeforeHide;
-            delete node.userData.workspaceSelectableBeforeHide;
-          }
-        } else if (!Object.prototype.hasOwnProperty.call(node.userData, 'workspaceSelectableBeforeHide')) {
-          node.userData.workspaceSelectableBeforeHide = node.selectable;
-          node.selectable = false;
-        }
+      const saved = node.userData.workspaceInteractionBeforeHide;
+      if (enabled) {
+        if (!saved) return;
+        if (saved.hasIgnoreFlag) node.ignoreReticleRaycast = saved.ignoreReticleRaycast;
+        else delete node.ignoreReticleRaycast;
+        if (typeof saved.selectable === 'boolean') node.selectable = saved.selectable;
+        delete node.userData.workspaceInteractionBeforeHide;
+        return;
       }
+
+      // Workspace controls expose both flags through the same pointerEvents
+      // property. Capture both before either setter changes that property.
+      node.userData.workspaceInteractionBeforeHide ??= {
+        hasIgnoreFlag: 'ignoreReticleRaycast' in node,
+        ignoreReticleRaycast: node.ignoreReticleRaycast,
+        selectable: node.selectable,
+      };
+      node.ignoreReticleRaycast = true;
+      if (typeof node.selectable === 'boolean') node.selectable = false;
     });
   }
 
@@ -2306,11 +2318,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
   findFirstValidUiIntersection(controller) {
     const controllerId = xb.user.controllers.indexOf(controller);
     const intersection = controllerId >= 0 ? xb.user.getRayIntersection(controllerId) : null;
-    const intersections = intersection ? [intersection] : [];
-    return intersections.find((intersection) => {
-      const target = intersection?.object;
-      return this.isUiTargetObject(target) && this.isValidReticleTargetObject(target);
-    }) || null;
+    return this.isUiTargetObject(intersection?.object) && this.isValidReticleTargetObject(intersection.object)
+      ? intersection : null;
   }
 
   updateAssetHover() {
@@ -2318,21 +2327,21 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const activeControllers = new Set();
     const controllers = xb.core.input.controllers || [];
     for (const controller of controllers) {
-      if (!controller?.userData?.connected) continue;
+      if (!controller?.userData?.connected || controller.visible === false) continue;
       activeControllers.add(controller);
     }
     const mouseController = xb.core.input.mouseController;
-    if (mouseController) activeControllers.add(mouseController);
+    if (mouseController?.userData?.connected && mouseController.visible !== false) activeControllers.add(mouseController);
 
     for (const controller of activeControllers) {
-      const uiIntersection = this.findFirstValidUiIntersection(controller);
-      const uiTargeted = !!uiIntersection && this.isUiTargetObject(uiIntersection.object);
+      const uiTargeted = !!this.findFirstValidUiIntersection(controller);
       const nearPoint = this.getNearFieldPoint(controller);
       const nearGizmo = this.transformGizmoController?.containsMoveHandlePoint(
-        nearPoint, WORKSPACE_TEST_SETTINGS.nearFieldTolerance);
+        nearPoint, WORKSPACE_INTERACTION_SETTINGS.nearFieldTolerance);
       this.assetInteractionController.updateHover(controller, {
         blocked: uiTargeted || nearGizmo,
         nearPoint,
+        allowConic: !this.isSelectionMode,
       });
     }
     for (const controller of this.assetInteractionController.hoveredByController.keys()) {
@@ -2352,69 +2361,40 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   updateXrUiRayVisibility() {
-    if (!xb.core?.renderer?.xr?.isPresenting || !xb.core?.input?.controllers) {
+    const controllers = xb.core?.input?.controllers;
+    if (!controllers) return;
+    if (!xb.core?.renderer?.xr?.isPresenting) {
+      for (const controller of controllers) updateWorkspaceRayVisual(controller, {suppressed: true});
       return;
     }
 
-    if (this.gizmoUiSuppressionActive) {
-      for (const controller of xb.core.input.controllers) {
-        if (controller?.reticle) {
-          controller.reticle.visible = false;
-          controller.reticle.targetObject = undefined;
-          controller.reticle.intersection = undefined;
-        }
-        controller?.traverse?.((child) => {
-          const isControllerRayVisual =
-            child?.constructor?.name === 'ControllerRayVisual' ||
-            (child instanceof THREE.Line && child.geometry?.attributes?.position?.count === 2);
-          if (isControllerRayVisual) {
-            child.visible = false;
-          }
-        });
-      }
-      return;
-    }
-
-    for (let i = 0; i < xb.core.input.controllers.length; i += 1) {
-      const controller = xb.core.input.controllers[i];
-      const uiIntersection = this.findFirstValidUiIntersection(controller);
-      const uiTargeted = !!uiIntersection;
-      const assetTargeted = !!this.assetInteractionController?.getHoveredAssetId(controller);
-
-      if (controller?.reticle) {
-        if (uiIntersection) {
-          controller.reticle.visible = true;
-          controller.reticle.intersection = uiIntersection;
-          controller.reticle.targetObject = uiIntersection.object;
-          if (typeof controller.reticle.setPoseFromIntersection === 'function') {
-            controller.reticle.setPoseFromIntersection(uiIntersection);
-          }
-          if (controller.reticle.direction && xb.user?.getReticleDirection) {
-            controller.reticle.direction.copy(xb.user.getReticleDirection(i));
-          }
-          if (typeof controller.reticle.setPressed === 'function') {
-            controller.reticle.setPressed(!!controller.userData?.selected);
-          }
-        } else {
-          controller.reticle.visible = false;
-          controller.reticle.targetObject = undefined;
-          controller.reticle.intersection = undefined;
+    const suppressed = this.gizmoUiSuppressionActive;
+    const cards = WORKSPACE_PANEL_KEYS.map((key) => this[key]);
+    cards.push(this.promptKeyboardCard);
+    for (const controller of controllers) {
+      const tracked = controller?.userData?.connected === true && controller.visible !== false;
+      const resolvedHit = tracked && !suppressed ? this.findFirstValidUiIntersection(controller) : null;
+      const uiIntersection = resolvedHit ?? (tracked && !suppressed && !this.assetChooser?.group
+        ? findWorkspaceCardAimHit(controller, cards)
+        : null);
+      const reticle = controller?.reticle;
+      if (reticle) {
+        const hit = uiIntersection;
+        reticle.visible = !!hit?.point;
+        reticle.targetObject = hit?.object;
+        reticle.intersection = hit || undefined;
+        if (hit?.point) {
+          reticle.position.copy(hit.point);
+          // Face the source so the dot remains readable at shallow angles.
+          controller.getWorldQuaternion(reticle.quaternion);
+          reticle.updateWorldMatrix(true, false);
         }
       }
 
-      controller?.traverse?.((child) => {
-        const isControllerRayVisual =
-          child?.constructor?.name === 'ControllerRayVisual' ||
-          (child instanceof THREE.Line && child.geometry?.attributes?.position?.count === 2);
-        if (!isControllerRayVisual) {
-          return;
-        }
-        child.visible = uiTargeted || assetTargeted;
-        const targetDistance = uiIntersection?.distance ||
-          this.assetInteractionController?.getHoverDistance(controller);
-        if (targetDistance && child.scale) {
-          child.scale.z = Math.max(targetDistance, 0.02);
-        }
+      updateWorkspaceRayVisual(controller, {
+        suppressed,
+        uiDistance: uiIntersection?.distance,
+        defaultLength: WORKSPACE_INTERACTION_SETTINGS.rayDefaultLength,
       });
     }
   }
@@ -2431,17 +2411,18 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   createAssetInteractionController() {
     this.assetChooser?.close();
-    this.assetChooser = new WorkspaceAssetChooser(this, WORKSPACE_TEST_SETTINGS.clickDurationMs);
+    this.assetChooser = new WorkspaceAssetChooser(this, WORKSPACE_INTERACTION_SETTINGS.clickDurationMs);
     this.assetInteractionController = new WorkspaceAssetInteractionController({
       sceneRoot: this,
-      clickDurationMs: WORKSPACE_TEST_SETTINGS.clickDurationMs,
-      selectionMode: WORKSPACE_TEST_SETTINGS.selectionMode,
-      nearFieldEnabled: WORKSPACE_TEST_SETTINGS.nearFieldEnabled,
-      nearFieldTolerance: WORKSPACE_TEST_SETTINGS.nearFieldTolerance,
-      nearFieldExitPadding: WORKSPACE_TEST_SETTINGS.nearFieldExitPadding,
+      clickDurationMs: WORKSPACE_INTERACTION_SETTINGS.clickDurationMs,
+      selectionMode: WORKSPACE_INTERACTION_SETTINGS.selectionMode,
+      nearFieldEnabled: WORKSPACE_INTERACTION_SETTINGS.nearFieldEnabled,
+      nearFieldTolerance: WORKSPACE_INTERACTION_SETTINGS.nearFieldTolerance,
+      nearFieldExitPadding: WORKSPACE_INTERACTION_SETTINGS.nearFieldExitPadding,
+      coneHalfAngleDegrees: WORKSPACE_INTERACTION_SETTINGS.coneHalfAngleDegrees,
       outlinesEnabled: true,
       outlineOptions: {
-        ...WORKSPACE_TEST_SETTINGS.outline,
+        ...WORKSPACE_INTERACTION_SETTINGS.outline,
         geometry: 'mesh',
         useWebGPU: !!xb.core?.renderer?.isWebGPURenderer,
       },
@@ -4802,7 +4783,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     authoredRoot.xb = {...authoredRoot.xb, pointerEvents: 'none'};
     this.add(authoredRoot);
 
-    const previewModel = new xb.ModelViewer({manipulation: false});
+    const previewModel = new xb.ModelViewer({manipulation: false, autoplay: false});
     previewModel.userData.assetId = assetRecord.assetId;
     previewModel.userData.isAssetPreviewModel = true;
     authoredRoot.add(previewModel);
@@ -5159,11 +5140,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
     if (event.target !== undefined) return;
     const nearPoint = this.getNearFieldPoint(controller);
-    if (this.transformGizmoController?.containsMoveHandlePoint(nearPoint, WORKSPACE_TEST_SETTINGS.nearFieldTolerance)) return;
+    if (this.transformGizmoController?.containsMoveHandlePoint(nearPoint, WORKSPACE_INTERACTION_SETTINGS.nearFieldTolerance)) return;
     if (this.selectionController?.getDrawMode()) {
       if (this.selectionController.isPinching) return;
       const picker = this.assetInteractionController;
-      const candidate = picker?.beginSelection(controller, {nearPoint});
+      const candidate = picker?.beginSelection(controller, {nearPoint, allowConic: false});
       const pending = picker?.selectionCandidates.get(controller);
       if (pending && (candidate !== this.activeAssetId || pending.choices?.length > 1)) {
         this.paintSelectionCandidates.set(controller, pending);
@@ -5280,7 +5261,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.transformGizmoController?.update();
     this.pruneTwoHandScaleClaims();
     this.twoHandScaleController?.update();
-    this.updateTransformGizmoUiSuppression();
     this.rockGestureRecallController?.update();
     this.selectionController?.update();
     const input = xb.core?.input;
@@ -5292,6 +5272,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       if (!isSourceAvailable(controller) || controller.inputSource !== pending.inputSource ||
           (pending.nearField && !this.getNearFieldPoint(controller))) this.cancelPaintSelection(controller);
     }
+    this.updateTransformGizmoUiSuppression();
     this.assetInteractionController?.updatePendingSelections((controller, pending) =>
       isSourceAvailable(controller) && (!pending.nearField || !!this.getNearFieldPoint(controller))
     );
@@ -5309,10 +5290,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.updateAssetHover();
     }
     this.assetInteractionController?.refreshVisuals();
-    this.updateXrUiRayVisibility();
   }
 
   dispose() {
+    this.stopRayPresentation?.();
     this.assetChooser?.close();
     if (this.devUiSwitchEnabled || this.keyboardPromptInputEnabled) {
       window.removeEventListener('keydown', this.devUiToggleKeyHandler);

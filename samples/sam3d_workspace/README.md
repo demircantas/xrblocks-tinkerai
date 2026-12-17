@@ -78,6 +78,34 @@ npm run dev
 
 The local static server now uses `Cache-Control: no-store`, which helps headset and desktop browsers pick up JS/UI changes reliably.
 
+## Interaction tuning
+
+`WORKSPACE_INTERACTION_SETTINGS` in `Sam3dWorkspaceScene.js` controls the asset
+selection cone and aiming line. `coneHalfAngleDegrees` defaults to 3 degrees.
+Set it to 0 for exact-only targeting. Direct hits take priority, and depth
+cycling and the chooser include only angular peers when the ray misses.
+Near-field contact retains its existing priority over cone hits.
+`rayDefaultLength` defaults to 3.5 meters in empty space and over assets.
+Over workspace UI, the ray ends at the aiming dot.
+
+Workspace model viewers load with autoplay disabled, including the cat.
+Animation support remains available to other XR Blocks viewers.
+
+### Headset validation
+
+- Aim just beside a small or segmented asset and confirm its hover and click
+  agree. Aim directly at another asset and confirm the direct hit wins.
+- Test overlapping assets with nearest, cycle, and chooser modes. Confirm
+  unrelated nearby assets stay out of the chooser.
+- Touch a surface with the index fingertip and check near-field selection and
+  release. Test UI, painting, and manipulation ownership in each mode.
+- Point into empty space and across an asset. Check that the thin ray follows
+  the tracked aim at full length. Verify the aiming dot over controls and
+  backgrounds in Generate, Segment, Compose, and Debug. Check suppression
+  during active tools and when tracking is lost.
+- Load the cat, confirm it stays still, then select, segment, move, and save
+  it. Reload the workspace and verify the saved transform and selection.
+
 ## Helpful URL Params
 
 - `prompt`

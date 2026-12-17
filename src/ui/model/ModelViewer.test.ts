@@ -156,3 +156,25 @@ describe('ModelViewer 3DGS integration', () => {
     expect(core.splats.renderer).toBeUndefined();
   });
 });
+
+it('keeps autoplay disabled per viewer while allowing explicit playback', () => {
+  const clip = new THREE.AnimationClip('move', 1, [
+    new THREE.NumberKeyframeTrack('.position[x]', [0, 1], [0, 1]),
+  ]);
+  for (const autoplay of [false, true]) {
+    const viewer = new ModelViewer(autoplay ? {} : {autoplay: false});
+    const animations = viewer as unknown as {
+      setupAnimations(gltf: {scene: THREE.Group; animations: THREE.AnimationClip[]}): void;
+      animationMixer: THREE.AnimationMixer;
+    };
+    const root = new THREE.Group();
+    animations.setupAnimations({scene: root, animations: [clip]});
+    animations.animationMixer.update(0.5);
+    expect(root.position.x).toBeCloseTo(autoplay ? 0.5 : 0);
+    if (!autoplay) {
+      viewer.playAnimation();
+      animations.animationMixer.update(0.5);
+      expect(root.position.x).toBeCloseTo(0.5);
+    }
+  }
+});
