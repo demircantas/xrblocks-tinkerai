@@ -33,8 +33,7 @@ export class WorkspaceToolboxPlacement {
     this.pendingAnchorUpdate = false;
     this.sceneMatrices = new Map();
     this.nextSceneScan = 0;
-    this.sceneRoots = [];
-    this.sceneLiveRoots = new Set();
+    this.scannedScene = false;
     this.sceneMovedRoots = new Set();
     this.front = new THREE.Vector3();
     this.right = new THREE.Vector3();
@@ -135,6 +134,15 @@ export class WorkspaceToolboxPlacement {
     if (this.selection === id) this.update(null, null);
   }
 
+  dispose() {
+    this.assets.clear();
+    this.uiCards.length = 0;
+    this.gizmo = null;
+    this.occluders.length = 0;
+    this.sceneMatrices.clear();
+    this.sceneMovedRoots.clear();
+  }
+
   trackSceneTransforms(selectedRoot, now) {
     const explicitlyDirty = this.sceneDirty;
     let changed = explicitlyDirty;
@@ -173,25 +181,27 @@ export class WorkspaceToolboxPlacement {
       selectedRoot.updateWorldMatrix(true, false);
       rememberTransform(selectedRoot);
     }
-    if (!explicitlyDirty && now < this.nextSceneScan) return changed;
+    this.scannedScene = explicitlyDirty || now >= this.nextSceneScan;
+    if (!this.scannedScene) return changed;
 
     this.nextSceneScan = now + CHECK_INTERVAL_MS;
-    this.sceneRoots.length = 0;
-    this.sceneLiveRoots.clear();
-    for (const asset of this.assets.values()) this.sceneRoots.push(asset.root);
-    for (const card of this.uiCards) this.sceneRoots.push(card.root);
-    if (this.gizmo) this.sceneRoots.push(this.gizmo.root);
-    for (const root of this.sceneRoots) {
-      this.sceneLiveRoots.add(root);
+    // Only registration changes can add or remove monitored roots.
+    if (explicitlyDirty) {
+      const roots = new Set();
+      for (const asset of this.assets.values()) roots.add(asset.root);
+      for (const card of this.uiCards) roots.add(card.root);
+      if (this.gizmo) roots.add(this.gizmo.root);
+      for (const root of this.sceneMatrices.keys()) {
+        if (!roots.has(root)) this.sceneMatrices.delete(root);
+      }
+      for (const root of roots) {
+        if (!this.sceneMatrices.has(root)) this.sceneMatrices.set(root, null);
+      }
+    }
+    for (const root of this.sceneMatrices.keys()) {
       if (root === selectedRoot) continue;
       root.updateWorldMatrix(true, false);
       rememberTransform(root);
-    }
-    for (const root of this.sceneMatrices.keys()) {
-      if (!this.sceneLiveRoots.has(root)) {
-        this.sceneMatrices.delete(root);
-        changed = true;
-      }
     }
     return changed;
   }
@@ -232,7 +242,10 @@ export class WorkspaceToolboxPlacement {
     }
     if ((!this.hasAnchor || this.pendingSceneCheck) && now >= this.nextCheck) {
       this.nextCheck = now + CHECK_INTERVAL_MS;
-      if (!this.checkNearbyPositions(selected)) {
+      const placed = this.checkNearbyPositions(selected);
+      // Scratch entries must not retain removed previews while deselected.
+      this.occluders.length = 0;
+      if (!placed) {
         this.visible = false;
         return null;
       }
@@ -374,7 +387,8 @@ export class WorkspaceToolboxPlacement {
   }
 
   addOccluder(entry) {
-    entry.root.updateWorldMatrix(true, false);
+    // A deferred check (e.g. after a press) can fall between scene scans.
+    if (!this.scannedScene) entry.root.updateWorldMatrix(true, false);
     entry.worldToLocal.copy(entry.root.matrixWorld).invert();
     entry.localEye.copy(this.eye).applyMatrix4(entry.worldToLocal);
     this.occluders.push(entry);
@@ -402,6 +416,15 @@ export class WorkspaceToolboxPlacement {
       .addScaledVector(UP, y * TOOLBOX_SIZE.height);
     for (const asset of this.occluders) {
       this.localTarget.copy(this.target).applyMatrix4(asset.worldToLocal);
+      // A segment entirely outside any one slab cannot reach the box.
+      const {min, max} = asset.bounds;
+      const a = asset.localEye;
+      const b = this.localTarget;
+      if (
+        (a.x < min.x && b.x < min.x) || (a.x > max.x && b.x > max.x) ||
+        (a.y < min.y && b.y < min.y) || (a.y > max.y && b.y > max.y) ||
+        (a.z < min.z && b.z < min.z) || (a.z > max.z && b.z > max.z)
+      ) continue;
       this.ray.origin.copy(asset.localEye);
       this.ray.direction
         .subVectors(this.localTarget, asset.localEye)

@@ -197,6 +197,29 @@ describe('workspace toolbox placement', () => {
     expect(placement.update('a', new THREE.Matrix4())).toBeNull();
   });
 
+  it('reuses scanned matrices but refreshes blockers on a deferred check', () => {
+    const scene = new THREE.Group();
+    const selected = asset(scene, [0, 0, -1]);
+    const blocker = asset(scene, [0.34, 0, -1.3], 0.25);
+    const placement = new WorkspaceToolboxPlacement();
+    placement.refreshAsset('a', selected.root, selected.content);
+    placement.refreshAsset('b', blocker.root, blocker.content);
+    const update = vi.spyOn(blocker.root, 'updateWorldMatrix');
+    const viewer = new THREE.Matrix4();
+    expect(placement.update('a', viewer).position.x).toBeGreaterThan(0);
+    expect(update).toHaveBeenCalledTimes(1);
+    selected.root.position.y = 0.01;
+    placement.update('a', viewer, true, 120);
+    blocker.root.position.z = -0.74;
+    expect(placement.update('a', viewer, false, 130).position.x).toBeLessThan(0);
+    placement.removeAsset('b');
+    placement.update('a', viewer, false, 140);
+    expect(placement.sceneMatrices.has(blocker.root)).toBe(false);
+    expect(placement.occluders).toHaveLength(0);
+    placement.dispose();
+    expect(placement.sceneMatrices.size).toBe(0);
+  });
+
   it('avoids geometry traversal while idle', () => {
     const scene = new THREE.Group();
     const {root, content} = asset(scene, [0, 0, -1]);

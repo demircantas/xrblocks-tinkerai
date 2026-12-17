@@ -87,6 +87,8 @@ the chooser. Exact ray hits take priority over near-field contact when the ray
 crosses a stack. The selection cone defaults to 3 degrees and includes angular
 hysteresis for stable hover. Near-field targeting keeps its surface tolerance
 and exit padding.
+The chooser appears over scene assets and owns pointer clicks while open.
+The contextual toolbox is hidden until the chooser closes.
 `rayDefaultLength` defaults to 3.5 meters in empty space and over assets.
 Over workspace UI, the ray ends at the aiming dot.
 

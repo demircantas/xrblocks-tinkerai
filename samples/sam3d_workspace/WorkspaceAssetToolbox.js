@@ -129,28 +129,24 @@ export class WorkspaceAssetToolbox {
     interactive,
     chooserOpen,
   }) {
+    const isVisible = !!assetId && visible && !chooserOpen;
     if (
       assetId !== this.assetId ||
       mode !== this.mode ||
-      visible !== this.isVisible
+      isVisible !== this.isVisible
     ) {
       this.confirmingDelete = false;
       this.revision += 1;
       this.interactingSources.clear();
     }
-    this.isVisible = visible;
+    this.isVisible = isVisible;
     this.assetId = assetId;
     this.mode = mode;
     this.state = {assetLabel, paintEnabled, paintMode, viewMode, brushRadius};
-    this.card.visible = !!assetId && visible;
+    this.card.visible = isVisible;
     if (!interactive || !this.card.visible) this.interactingSources.clear();
-    // The chooser owns pointer settings until it closes.
-    if (!chooserOpen) {
-      this.card.xb.interactionEnabled = interactive && this.card.visible;
-      this.card.xb.pointerEvents = this.card.xb.interactionEnabled
-        ? 'auto'
-        : 'none';
-    }
+    this.card.xb.interactionEnabled = interactive && this.card.visible;
+    this.card.xb.pointerEvents = this.card.xb.interactionEnabled ? 'auto' : 'none';
     this.render();
   }
 

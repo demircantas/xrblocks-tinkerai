@@ -2489,10 +2489,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
     cards.push(this.promptKeyboardCard);
     for (const controller of controllers) {
       const tracked = controller?.userData?.connected === true && controller.visible !== false;
-      const resolvedHit = tracked && !suppressed ? this.findFirstValidUiIntersection(controller) : null;
-      const uiIntersection = resolvedHit ?? (tracked && !suppressed && !this.assetChooser?.group
-        ? findWorkspaceCardAimHit(controller, cards)
-        : null);
+      let uiIntersection = null;
+      if (tracked && !suppressed) {
+        if (this.assetChooser?.group) {
+          uiIntersection = this.assetChooser.aimHit(this.assetChooser.rayFromController(controller));
+        } else {
+          uiIntersection = this.findFirstValidUiIntersection(controller) ?? findWorkspaceCardAimHit(controller, cards);
+        }
+      }
       const reticle = controller?.reticle;
       if (reticle) {
         const hit = uiIntersection;
@@ -2527,7 +2531,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   createAssetInteractionController() {
     this.assetChooser?.close();
-    this.assetChooser = new WorkspaceAssetChooser(this, WORKSPACE_INTERACTION_SETTINGS.clickDurationMs);
+    this.assetChooser = new WorkspaceAssetChooser(this, WORKSPACE_INTERACTION_SETTINGS.clickDurationMs, {
+      onChoose: (assetId) => this.assetInteractionController?.select(assetId),
+      onVisibilityChange: () => this.updateAssetToolbox(),
+    });
     this.assetInteractionController = new WorkspaceAssetInteractionController({
       sceneRoot: this,
       clickDurationMs: WORKSPACE_INTERACTION_SETTINGS.clickDurationMs,
@@ -2755,6 +2762,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
       return;
     }
 
+    this.updatePromptSummary();
+    this.updateUserFlowUi();
+  }
+
+  updatePromptSummary() {
     const prompt = this.currentPrompt || '(empty)';
     const assetCount = this.workspaceState.assets.length;
     const activeAsset = this.activeAssetId ? this.getAssetRecord(this.activeAssetId) : null;
@@ -2766,7 +2778,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
       : '';
     this.promptText.text =
       `Prompt: ${prompt}\nAssets: ${assetCount}${activeSuffix}${selectionSuffix}`;
-    this.updateUserFlowUi();
   }
 
   updateMicDiagnostics(extraMessage = '') {
@@ -2794,8 +2805,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   updateSelectionUi() {
-    this.updateAssetToolbox();
     if (!this.sculptModeButton || !this.paintModeButton || !this.clearSelectionButton) {
+      this.updateAssetToolbox();
       return;
     }
 
@@ -3869,6 +3880,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     const derivedGroup = new THREE.Group();
+    derivedGroup.xb = {pointerEvents: 'none'};
     derivedGroup.name = `${assetId}-kept-only-view`;
     model.updateWorldMatrix(true, true);
     const modelInverseWorld = new THREE.Matrix4().copy(model.matrixWorld).invert();
@@ -3883,6 +3895,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
       const derivedMaterial = this.cloneDerivedMaterial(node.material);
       const derivedMesh = new THREE.Mesh(derivedGeometry, derivedMaterial);
+      derivedMesh.xb = {pointerEvents: 'none'};
       derivedMesh.userData.isDerivedKeptOnly = true;
       derivedMesh.userData.ownsDerivedGeometry = true;
       derivedMesh.userData.ownsDerivedMaterial = true;
@@ -4004,15 +4017,16 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (!assetId) {
       return;
     }
-    const assetRecord = this.getAssetRecord(assetId);
-    if (!assetRecord) {
-      return;
-    }
+    const assets = this.workspaceState.assets;
+    const index = assets.findIndex((asset) => asset.assetId === assetId);
+    if (index < 0) return;
 
-    this.upsertAssetRecord({
-      ...assetRecord,
-      selections,
-    });
+    // Only the debug prompt shows the selection group count. A stroke does
+    // not change the active asset, navigation, brush settings or transform.
+    const assetRecord = {...assets[index], selections};
+    assets[index] = assetRecord;
+    if (this.promptText) this.updatePromptSummary();
+    this.syncTransformGizmo();
 
     if ((assetRecord.viewMode || 'full') === 'kept-only') {
       this.rebuildKeptOnlyView(assetId);
@@ -4073,20 +4087,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.assetInteractionController?.cancelPendingSelections();
     this.transformGizmoController?.stopInteraction();
     this.cancelTwoHandScale();
-    // The preview tree is visual only. The workspace picks assets itself
-    // and every supported transform is applied to the authored root.
-    for (const [assetId, previewModel] of this.assetPreviewModels.entries()) {
-      previewModel.manipulation = false;
-      previewModel.traverse((node) => {
-        node.xb = {...node.xb, pointerEvents: 'none'};
-      });
-
-      const authoredRoot = this.getAssetRoot(assetId);
-      if (authoredRoot) {
-        authoredRoot.xb = {...authoredRoot.xb, pointerEvents: 'none'};
-      }
-    }
-
     this.transformGizmoController?.setEnabled(
       !!this.activeAssetId && !this.isSelectionMode &&
         !this.twoHandScaleController?.isActive() && this.shouldEnableTransformTools()
@@ -4959,6 +4959,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     await previewModel.load(assetRecord.glbUrl);
     this.markModelViewerHelperNodes(previewModel);
+    // ModelViewer rebuilds interaction surfaces on every manipulation write.
+    // The workspace owns picking for the lifetime of this visual-only preview.
+    if (previewModel.manipulation !== false) previewModel.manipulation = false;
+    previewModel.traverse((node) => {
+      node.xb = {...node.xb, pointerEvents: 'none'};
+    });
 
     const transformMatrix = normalizeTransformMatrix(assetRecord);
     if (transformMatrix) {
@@ -5384,13 +5390,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.assetInteractionController.cancelSelection(controller);
     }
     if (this.assetChooser?.group) {
-      const choice = this.assetChooser.end(controller,
+      this.assetChooser.finish(controller,
         this.assetInteractionController.rayFromController(controller),
         event.reason === 'released' || event.reason === 'released-outside');
-      if (choice) {
-        this.assetChooser.close();
-        if (choice.assetId) this.assetInteractionController.select(choice.assetId);
-      }
       return;
     }
     if (this.twoHandScaleController?.hasSource(controller)) {
@@ -5472,7 +5474,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.stopRayPresentation?.();
     this.assetChooser?.close();
     this.assetToolbox?.dispose();
-    this.toolboxPlacement.assets.clear();
     if (this.devUiSwitchEnabled || this.keyboardPromptInputEnabled) {
       window.removeEventListener('keydown', this.devUiToggleKeyHandler);
     }
@@ -5498,6 +5499,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.assetInteractionController?.dispose();
     this.selectionController = null;
     this.clearAssetInstances();
+    this.toolboxPlacement.dispose();
     if (xb.core?.scene && xb.core.scene.environment === this.environmentTexture) {
       xb.core.scene.environment = this.previousEnvironment;
     }

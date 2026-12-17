@@ -169,6 +169,49 @@ describe('SAM3D workspace gesture routing', () => {
     expect(readAuthoredAssetTransform(root)).toEqual(transform);
   });
 
+  it('sets preview pointer ownership once and skips unrelated trees on mode changes', async () => {
+    const {scene} = makeInteractionScene();
+    await scene.instantiateAssetRecord({
+      assetId: 'cat', glbUrl: 'cat.glb', selections: [], viewMode: 'full',
+    }, {setActive: false});
+    const preview = scene.getAssetPreviewModel('cat');
+    preview.traverse((node: THREE.Object3D) => expect(node.xb?.pointerEvents).toBe('none'));
+    const traverse = vi.spyOn(preview, 'traverse');
+    scene.applyWorkspaceInteractionPolicy();
+    expect(traverse).not.toHaveBeenCalled();
+  });
+
+  it('updates the selection summary without rerendering unrelated controls', () => {
+    const {scene} = makeInteractionScene();
+    scene.promptText = {text: ''};
+    vi.clearAllMocks();
+    const selections = [{nodePath: '/Mesh_0', vertexIndices: [1, 2, 3]}];
+    scene.handleSelectionChanged('mug', selections, 3);
+    expect(scene.getAssetRecord('mug').selections).toEqual(selections);
+    expect(scene.promptText.text).toContain('Selection groups: 1');
+    expect(scene.updateSelectionUi).not.toHaveBeenCalled();
+    expect(scene.updateTransformUi).not.toHaveBeenCalled();
+    expect(scene.updateUserFlowUi).not.toHaveBeenCalled();
+  });
+
+  it('fits indexed chooser miniatures to the drawn vertices of every instance', () => {
+    const parent = new THREE.Group();
+    const chooser = new WorkspaceAssetChooser(parent, 300);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      0, 0, 0, 1, 0, 0, 0, 1, 0, 100, 0, 0,
+    ], 3));
+    geometry.setIndex([0, 1, 3, 0, 1, 2, 2, 1, 0]);
+    geometry.setDrawRange(3, 6);
+    const mesh = new THREE.InstancedMesh(geometry, new THREE.MeshBasicMaterial(), 2);
+    mesh.setMatrixAt(1, new THREE.Matrix4().makeTranslation(3, 0, 0));
+    chooser.addMiniature(parent, mesh, 0, 0, 1);
+    const holder = parent.children[0];
+    expect(holder.scale.x).toBeCloseTo(0.25);
+    expect(holder.children[0].position.x).toBeCloseTo(-2);
+    chooser.close();
+  });
+
   it('keeps the XR line visible on misses and preserves hit and suppression feedback', () => {
     const {scene, left} = makeInteractionScene();
     const visual = new ControllerRayVisual();
@@ -287,11 +330,15 @@ describe('SAM3D workspace gesture routing', () => {
     const chooser = scene.assetChooser;
     expect(chooser.open(['mug', 'other'], scene.assetInteractionController.assets,
       new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, 0, -1)))).toBe(true);
+    // Opening and closing update the toolbox immediately, before the next frame.
+    expect(toolbox.card.visible).toBe(false);
+    expect(toolbox.card.xb.pointerEvents).toBe('none');
     scene.updateAssetToolbox();
     expect(toolbox.card.xb.pointerEvents).toBe('none');
     press('delete')();
     expect(toolbox.confirmingDelete).toBe(false);
     chooser.close();
+    expect(toolbox.card.visible).toBe(true);
     scene.updateAssetToolbox();
     expect(toolbox.card.xb.pointerEvents).toBe('auto');
 
@@ -488,6 +535,40 @@ describe('SAM3D workspace gesture routing', () => {
     left.position.x = 0.4;
     scene.updateXrUiRayVisibility();
     expect(reticle.visible).toBe(false);
+    reticle.dispose();
+  });
+
+  it('lands the pointer dot on chooser tiles and background, and clears it on a miss', () => {
+    const {scene, left} = makeInteractionScene();
+    const reticle = new Reticle();
+    const line = new ControllerRayVisual();
+    Object.assign(left, {reticle});
+    left.add(line);
+    left.position.set(0, 0, 0);
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const chooser = scene.assetChooser;
+    chooser.open(['mug', 'other'], scene.assetInteractionController.assets,
+      new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, 0, -1)));
+    const tile = chooser.targets[1];
+    const direction = tile.getWorldPosition(new THREE.Vector3()).normalize();
+    left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(true);
+    expect(reticle.targetObject).toBe(tile);
+    expect(reticle.position.distanceTo(reticle.intersection!.point)).toBeCloseTo(0);
+    expect(line.scale.z).toBeCloseTo(reticle.intersection!.distance);
+
+    left.quaternion.identity();
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(true);
+    expect(reticle.targetObject).toBe(chooser.panel);
+
+    left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), new THREE.Vector3(1, 0, -1).normalize());
+    scene.updateXrUiRayVisibility();
+    expect(reticle.visible).toBe(false);
+    expect(reticle.targetObject).toBeUndefined();
+    expect(line.scale.z).toBe(3.5);
+    chooser.close();
     reticle.dispose();
   });
 
