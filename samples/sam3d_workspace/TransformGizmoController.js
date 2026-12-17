@@ -9,13 +9,13 @@ const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const DEFAULT_GIZMO_RADIUS = 0.14;
 const MIN_GIZMO_RADIUS = 0.09;
 const MAX_GIZMO_RADIUS = 0.42;
-const MOVE_HANDLE_RADIUS = 0.11;
+const MOVE_HANDLE_RADIUS = 0.02;
 const SCALE_HANDLE_SIZE = 0.18;
 const HANDLE_OPACITY = 0.5;
 const HOVER_OPACITY = 1.0;
 const ACTIVE_OPACITY = 1.0;
 const DIRECT_GRAB_TORUS_THRESHOLD = 0.22;
-const DIRECT_GRAB_SPHERE_THRESHOLD = 0.22;
+const DIRECT_GRAB_SPHERE_THRESHOLD = MOVE_HANDLE_RADIUS;
 const DIRECT_GRAB_BOX_THRESHOLD = 0.18;
 
 function isFinitePosition(position) {
@@ -290,6 +290,10 @@ export class TransformGizmoController {
     this.root.position.copy(this.targetWorldPosition);
     this.root.quaternion.copy(this.targetWorldQuaternion);
     this.root.scale.setScalar(gizmoRadius);
+    const moveHandle = this.handles.find(
+      (mesh) => mesh.userData?.transformHandle?.type === 'move'
+    );
+    if (moveHandle) this.setHandleVisualScale(moveHandle, 1);
   }
 
   findContentRoot(target) {
@@ -602,8 +606,14 @@ export class TransformGizmoController {
         isNear = this.getHandleProximityScore(mesh, controllerPositions[i]) < Infinity;
       }
       mesh.material.opacity = isActive ? ACTIVE_OPACITY : isNear ? HOVER_OPACITY : HANDLE_OPACITY;
-      mesh.scale.setScalar(isActive ? 1.1 : isNear ? 1.04 : 1.0);
+      this.setHandleVisualScale(mesh, isActive ? 1.1 : isNear ? 1.04 : 1.0);
     }
+  }
+
+  setHandleVisualScale(mesh, multiplier) {
+    const isMoveHandle = mesh.userData?.transformHandle?.type === 'move';
+    const gizmoScale = Math.max(Math.abs(this.root.scale.x), 1e-6);
+    mesh.scale.setScalar(isMoveHandle ? multiplier / gizmoScale : multiplier);
   }
 
   getHandleProximityScore(mesh, controllerWorld) {
@@ -639,7 +649,7 @@ export class TransformGizmoController {
       if (!meshHandle) continue;
       const matches = meshHandle.name === handle?.name;
       mesh.material.opacity = matches && isActive ? ACTIVE_OPACITY : HANDLE_OPACITY;
-      mesh.scale.setScalar(matches && isActive ? 1.1 : 1.0);
+      this.setHandleVisualScale(mesh, matches && isActive ? 1.1 : 1.0);
     }
   }
 
