@@ -2456,12 +2456,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
         if (!assetId) return;
         const assetRecord = this.getAssetRecord(assetId);
         if (!assetRecord || this.getAssetRoot(assetId) !== model) return;
-        assetRecord.transformMatrix = this.getPersistedTransformMatrix(
-          model,
-          normalizeTransformMatrix(assetRecord)
-        );
-        this.refreshPromptText();
-        this.updateTransformUi();
+        // The gizmo already updated the authored root. Neither the prompt
+        // nor the asset controls display pose values.
+        assetRecord.transformMatrix = model.matrixWorld.toArray();
       },
       onStatus: (text) => this.setStatus(text),
     });
@@ -2472,10 +2469,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       onTransformChanged: (root, assetId) => {
         const assetRecord = this.getAssetRecord(assetId);
         if (!assetRecord || this.getAssetRoot(assetId) !== root) return;
-        assetRecord.transformMatrix = this.getPersistedTransformMatrix(
-          root,
-          normalizeTransformMatrix(assetRecord)
-        );
+        assetRecord.transformMatrix = root.matrixWorld.toArray();
       },
       onGestureChanged: (active) => {
         if (active) {

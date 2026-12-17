@@ -1,7 +1,8 @@
 import * as THREE from 'three';
+import {CHUNK_INDICES, displayedRanges, getChunks, visitChunks} from './WorkspaceTriangleRanges.js';
 
 /** Finds the closest displayed surface within a world-space hand tolerance. */
-export function findNearFieldAsset(assets, point, tolerance, previousId, exitPadding = 0) {
+export function findNearFieldAsset(assets, point, tolerance, previousId, exitPadding = 0, matricesCurrent = false) {
   if (!point || !Number.isFinite(tolerance) || tolerance <= 0) return null;
   const bounds = new THREE.Box3();
   const triangle = new THREE.Triangle();
@@ -13,7 +14,7 @@ export function findNearFieldAsset(assets, point, tolerance, previousId, exitPad
 
   for (const {assetId, content} of assets.values()) {
     const limit = tolerance + (assetId === previousId ? exitPadding : 0);
-    content.updateWorldMatrix(true, true);
+    if (!matricesCurrent) content.updateWorldMatrix(true, true);
     if (!isVisible(content)) continue;
     content.traverseVisible((mesh) => {
       if (!mesh.isMesh || !mesh.geometry?.attributes.position ||
@@ -34,13 +35,15 @@ export function findNearFieldAsset(assets, point, tolerance, previousId, exitPad
         }
         const index = geometry.index;
         const count = index?.count ?? geometry.attributes.position.count;
-        const range = geometry.drawRange;
-        const groups = Array.isArray(mesh.material)
-          ? geometry.groups.filter((group) => mesh.material[group.materialIndex]?.visible !== false && mesh.material[group.materialIndex])
-          : mesh.material?.visible !== false ? [{start: 0, count}] : [];
-        for (const group of groups) {
-          const start = Math.max(0, range.start, group.start);
-          const end = Math.min(count, range.start + range.count, group.start + group.count);
+        const ranges = displayedRanges(geometry, mesh.material);
+        const staticMesh = !mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.length &&
+          mesh.getVertexPosition === THREE.Mesh.prototype.getVertexPosition;
+        const chunks = staticMesh && count > CHUNK_INDICES && ranges.length
+          ? getChunks(geometry.attributes.position, index) : null;
+        // Test world bounds so nonuniform scales preserve the hand tolerance.
+        const intersects = (box) => bounds.copy(box).applyMatrix4(matrix)
+          .expandByScalar(Math.min(limit, distance)).containsPoint(point);
+        function testIndices(start, end) {
           for (let i = start; i + 2 < end; i += 3) {
             mesh.getVertexPosition(index ? index.getX(i) : i, triangle.a).applyMatrix4(matrix);
             mesh.getVertexPosition(index ? index.getX(i + 1) : i + 1, triangle.b).applyMatrix4(matrix);
@@ -50,8 +53,15 @@ export function findNearFieldAsset(assets, point, tolerance, previousId, exitPad
             if (candidateDistance > limit || candidateDistance > distance ||
                 (candidateDistance === distance && best && assetId >= best.assetId)) continue;
             distance = candidateDistance;
-            best = {assetId, distance, point: closest.clone(), nearField: true};
+            best ??= {nearField: true, point: new THREE.Vector3()};
+            best.assetId = assetId;
+            best.distance = distance;
+            best.point.copy(closest);
           }
+        }
+        for (const {start, end} of ranges) {
+          if (chunks && start % 3 === 0) visitChunks(chunks, start, end, intersects, testIndices);
+          else testIndices(start, end);
         }
       }
     });

@@ -564,6 +564,7 @@ export class MeshSelectionController {
     );
     const nextMesh = this.createDebugSphereMesh(nextCapacity);
     this.overlay.remove(this.sculptMesh);
+    this.sculptMesh.dispose();
     this.sculptMesh = nextMesh;
     this.disableReticleRaycast(this.sculptMesh);
     this.sculptSphereCapacity = nextCapacity;
@@ -639,6 +640,7 @@ export class MeshSelectionController {
     this.overlay.remove(this.sculptMesh);
     if (USE_DEBUG_SPHERE_BRUSH) {
       this.sculptMesh.count = 0;
+      this.sculptMesh.dispose();
     } else {
       this.sculptMesh.material?.dispose?.();
       this.sculptMesh.geometry?.dispose?.();
@@ -738,9 +740,13 @@ export class MeshSelectionController {
       const pos = meta.positionAttr.array;
       const stride = meta.positionAttr.itemSize || 3;
 
+      // getWorldScale already refreshed matrixWorld. Reject vertices outside
+      // the stroke before doing the exact per-sample distance tests.
+      const inverse = new THREE.Matrix4().copy(mesh.matrixWorld).invert();
       const localStrokePoints = this.strokeWorldPoints.map((point) =>
-        mesh.worldToLocal(point.clone())
+        point.clone().applyMatrix4(inverse)
       );
+      const bounds = new THREE.Box3().setFromPoints(localStrokePoints).expandByScalar(localRadius);
 
       for (let i = 0; i < meta.vertexCount; i++) {
         const base = i * stride;
@@ -748,6 +754,9 @@ export class MeshSelectionController {
         const vy = pos[base + 1];
         const vz = pos[base + 2];
 
+        if (vx < bounds.min.x || vx > bounds.max.x ||
+            vy < bounds.min.y || vy > bounds.max.y ||
+            vz < bounds.min.z || vz > bounds.max.z) continue;
         let touched = false;
         for (const strokePoint of localStrokePoints) {
           const dx = vx - strokePoint.x;

@@ -1,13 +1,10 @@
 import * as THREE from 'three';
 import {updatePose} from './WorkspaceMeshPose.js';
+import {attributeVersion, displayedRanges, getChunks, visitChunks} from './WorkspaceTriangleRanges.js';
 
-// Cache small local-space bounds for meshes without an SDK-provided BVH.
-// Geometry versions invalidate the cache when segmentation changes vertices.
-const chunkCache = new WeakMap();
 const boundsCache = new WeakMap();
 const posedPositions = new WeakMap();
 const vertex = new THREE.Vector3();
-const CHUNK_INDICES = 96 * 3;
 
 /** Finds angularly close displayed surfaces after the central ray has missed. */
 export function findConeAssets(
@@ -186,27 +183,11 @@ export function findConeAssets(
             testTriangle(triangle);
           }
         }
-        function visitChunks(node, start, end) {
-          if (
-            !node ||
-            node.end <= start ||
-            node.start >= end ||
-            !intersectsCone(
-              bounds.copy(node.box).applyMatrix4(world),
-              best?.angle ?? limit
-            )
-          )
-            return;
-          if (node.left) {
-            visitChunks(node.left, start, end);
-            visitChunks(node.right, start, end);
-          } else {
-            testIndices(Math.max(start, node.start), Math.min(end, node.end));
-          }
-        }
+        const intersects = (box) =>
+          intersectsCone(bounds.copy(box).applyMatrix4(world), best?.angle ?? limit);
         const chunks = alignedRanges ? getChunks(position, index) : null;
         for (const {start, end} of ranges) {
-          if (chunks) visitChunks(chunks, start, end);
+          if (chunks) visitChunks(chunks, start, end, intersects, testIndices);
           else testIndices(start, end);
         }
       }
@@ -219,81 +200,6 @@ export function findConeAssets(
       a.distance - b.distance ||
       (a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0)
   );
-}
-
-function displayedRanges(geometry, material) {
-  const count = geometry.index?.count ?? geometry.attributes.position.count;
-  const range = geometry.drawRange;
-  const groups = Array.isArray(material)
-    ? geometry.groups.filter(
-        (group) =>
-          material[group.materialIndex]?.visible !== false &&
-          material[group.materialIndex]
-      )
-    : material.visible !== false
-      ? [{start: 0, count}]
-      : [];
-  return groups
-    .map((group) => ({
-      start: Math.max(0, range.start, group.start),
-      end: Math.min(
-        count,
-        range.start + range.count,
-        group.start + group.count
-      ),
-    }))
-    .filter(({start, end}) => end - start >= 3);
-}
-
-function getChunks(position, index) {
-  const cached = chunkCache.get(position);
-  const positionVersion = attributeVersion(position);
-  if (
-    cached?.position === position &&
-    cached.positionVersion === positionVersion &&
-    cached.index === index &&
-    cached.indexVersion === index?.version
-  )
-    return cached.root;
-  const count = index?.count ?? position.count;
-  const chunks = [];
-  const vertex = new THREE.Vector3();
-  for (let start = 0; start < count; start += CHUNK_INDICES) {
-    const box = new THREE.Box3();
-    for (let i = start; i < Math.min(start + CHUNK_INDICES, count); i++) {
-      box.expandByPoint(
-        vertex.fromBufferAttribute(position, index ? index.getX(i) : i)
-      );
-    }
-    chunks.push({box, start, end: Math.min(start + CHUNK_INDICES, count)});
-  }
-  function build(start, end) {
-    if (start >= end) return null;
-    if (end - start === 1) return chunks[start];
-    const middle = Math.floor((start + end) / 2);
-    const left = build(start, middle);
-    const right = build(middle, end);
-    return {
-      left,
-      right,
-      start: left.start,
-      end: right.end,
-      box: left.box.clone().union(right.box),
-    };
-  }
-  const root = build(0, chunks.length);
-  chunkCache.set(position, {
-    position,
-    positionVersion,
-    index,
-    indexVersion: index?.version,
-    root,
-  });
-  return root;
-}
-
-function attributeVersion(attribute) {
-  return attribute.version ?? attribute.data?.version;
 }
 
 function localBounds(geometry, position) {

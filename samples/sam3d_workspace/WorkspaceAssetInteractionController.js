@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import {CHUNK_INDICES, getChunks, visitChunks} from './WorkspaceTriangleRanges.js';
 import {WorkspaceAssetOutline} from './WorkspaceAssetOutline.js';
 import {findNearFieldAsset} from './WorkspaceNearField.js';
 import {findConeAssets} from './WorkspaceConeSelection.js';
@@ -256,7 +257,8 @@ export class WorkspaceAssetInteractionController {
     const exactStack = candidates?.length > 1;
     if (!exactStack) {
       const nearHit = this.nearFieldEnabled && findNearFieldAsset(
-        this.assets, nearPoint, this.nearFieldTolerance, previousNear, this.nearFieldExitPadding);
+        this.assets, nearPoint, this.nearFieldTolerance, previousNear, this.nearFieldExitPadding,
+        resolvesStacks && !!ray);
       if (nearHit) return nearHit;
     }
     if (candidates) {
@@ -289,10 +291,12 @@ export class WorkspaceAssetInteractionController {
         // Raycast against the displayed geometry with a query-only material.
         // Back faces are needed when the ray starts inside a closed mesh.
         const material = object.material;
-        const queryMesh = Object.create(object);
-        queryMesh.material = Array.isArray(material) ? material.map(() => DOUBLE_SIDED) : DOUBLE_SIDED;
         hits.length = 0;
-        queryMesh.raycast(this.raycaster, hits);
+        if (!raycastChunks(object, DOUBLE_SIDED, this.raycaster, hits)) {
+          const queryMesh = Object.create(object);
+          queryMesh.material = Array.isArray(material) ? material.map(() => DOUBLE_SIDED) : DOUBLE_SIDED;
+          queryMesh.raycast(this.raycaster, hits);
+        }
         for (const hit of hits) {
           const surface = Array.isArray(material) ? material[hit.face?.materialIndex] : material;
           if (!surface || surface.visible === false) continue;
@@ -345,7 +349,9 @@ function intersectVisibleAsset(object, raycaster, hits) {
   // Kept-only assets can still contain a hidden, full-resolution mesh.
   if (!object.visible || object.userData?.isModelViewerHelper ||
       object.userData?.isWorkspaceAssetSelectionVisual) return;
-  if (object.layers.test(raycaster.layers) && object.raycast(raycaster, hits) === false) return;
+  if (object.layers.test(raycaster.layers) &&
+      !raycastChunks(object, object.material, raycaster, hits) &&
+      object.raycast(raycaster, hits) === false) return;
   for (const child of object.children) intersectVisibleAsset(child, raycaster, hits);
 }
 
@@ -370,4 +376,57 @@ function hasHelperAncestor(object, root) {
     current = current.parent;
   }
   return false;
+}
+
+// Limit Three's own raycast to contiguous candidate runs. The query mesh owns
+// its draw range so the rendered geometry and painting indices never change.
+const queryMeshes = new WeakMap();
+const localRay = new THREE.Ray();
+const inverse = new THREE.Matrix4();
+const sphere = new THREE.Sphere();
+
+function raycastChunks(mesh, material, raycaster, hits) {
+  const geometry = mesh.geometry;
+  if (!mesh.isMesh || mesh.isInstancedMesh || mesh.isBatchedMesh || mesh.isSkinnedMesh ||
+      mesh.morphTargetInfluences?.length || geometry.boundsTree || Array.isArray(mesh.material) ||
+      !material || mesh.raycast !== THREE.Mesh.prototype.raycast ||
+      mesh.getVertexPosition !== THREE.Mesh.prototype.getVertexPosition) return false;
+  const position = geometry.attributes.position;
+  const count = geometry.index?.count ?? position?.count;
+  const {start, count: length} = geometry.drawRange;
+  const end = Math.min(start + length, count);
+  if (!position || end - start < 4 * CHUNK_INDICES || start % 3 || end % 3) return false;
+  if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+  sphere.copy(geometry.boundingSphere).applyMatrix4(mesh.matrixWorld);
+  if (!raycaster.ray.intersectsSphere(sphere)) return true;
+  localRay.copy(raycaster.ray).applyMatrix4(inverse.copy(mesh.matrixWorld).invert());
+
+  let query = queryMeshes.get(mesh);
+  if (!query) {
+    query = new THREE.Mesh(new THREE.BufferGeometry(), material);
+    queryMeshes.set(mesh, query);
+  }
+  query.material = material;
+  query.matrixWorld.copy(mesh.matrixWorld);
+  query.geometry.attributes = geometry.attributes;
+  query.geometry.index = geometry.index;
+  query.geometry.boundingSphere = geometry.boundingSphere;
+  query.geometry.boundingBox = geometry.boundingBox;
+  let first = 0;
+  let last = 0;
+  function flush() {
+    if (last <= first) return;
+    query.geometry.setDrawRange(first, last - first);
+    query.raycast(raycaster, hits);
+  }
+  visitChunks(getChunks(position, geometry.index), start, end,
+    (box) => localRay.intersectsBox(box), (a, b) => {
+      if (a !== last) {
+        flush();
+        first = a;
+      }
+      last = b;
+    });
+  flush();
+  return true;
 }

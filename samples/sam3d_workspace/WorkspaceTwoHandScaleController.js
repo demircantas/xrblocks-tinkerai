@@ -55,6 +55,7 @@ export class WorkspaceTwoHandScaleController {
     this.pivotWorld = new THREE.Vector3();
     this.pivotParent = new THREE.Vector3();
     this.pivotOffset = new THREE.Vector3();
+    this.nextScale = new THREE.Vector3();
     this.nextPosition = new THREE.Vector3();
     this.parentInverse = new THREE.Matrix4();
     this.parentWorld = new THREE.Matrix4();
@@ -232,7 +233,7 @@ export class WorkspaceTwoHandScaleController {
       MIN_SCALE_FACTOR,
       MAX_SCALE_FACTOR
     );
-    const scale = gesture.baselineScale.clone().multiplyScalar(factor);
+    const scale = this.nextScale.copy(gesture.baselineScale).multiplyScalar(factor);
     if (!Number.isFinite(factor) || !isPositiveVector(scale)) {
       this.cancel();
       return false;

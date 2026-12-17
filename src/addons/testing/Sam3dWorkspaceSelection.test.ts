@@ -54,6 +54,23 @@ describe('SAM3D workspace asset selection restoration', () => {
     expect(controller.exportSelections()).toEqual(firstSaved);
   });
 
+  it('releases replaced brush instance buffers while keeping shared geometry', () => {
+    const model = new THREE.Group();
+    model.add(new THREE.Mesh(new THREE.BoxGeometry()));
+    controller = new MeshSelectionController({sceneRoot: new THREE.Group()});
+    controller.attach({assetId: 'brush', model});
+    controller.setDrawMode(true);
+    const old = controller.sculptMesh;
+    const release = vi.spyOn(old, 'dispose');
+    const geometry = vi.spyOn(old.geometry, 'dispose');
+    controller.ensureDebugSphereCapacity(100);
+    expect(release).toHaveBeenCalledOnce();
+    const next = vi.spyOn(controller.sculptMesh, 'dispose');
+    controller.cancelStroke();
+    expect(next).toHaveBeenCalledOnce();
+    expect(geometry).not.toHaveBeenCalled();
+  });
+
   it('keeps brush source geometry/counts stable across repeated kept-view rebuilds', () => {
     const root = new THREE.Group();
     const model = new THREE.Group();

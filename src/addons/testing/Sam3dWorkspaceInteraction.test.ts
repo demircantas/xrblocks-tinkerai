@@ -1064,6 +1064,35 @@ describe('SAM3D workspace object interaction foundation', () => {
     expect(picker.updateHover(controller, {nearPoint: new THREE.Vector3(1, 0, 0)})).toBe('front');
   });
 
+  it.each([true, false])('keeps dense ray and near hits current (indexed = %s)', (indexed) => {
+    picker = new WorkspaceAssetInteractionController({outlinesEnabled: false, selectionMode: 'cycle'});
+    const plane = new THREE.PlaneGeometry(2, 2, 32, 32);
+    const geometry = indexed ? plane : plane.toNonIndexed();
+    const mesh = new THREE.Mesh(geometry);
+    mesh.position.z = -2;
+    mesh.scale.set(2, 0.5, 1);
+    picker.registerAsset('plane', mesh, mesh);
+    const ray = new THREE.Ray(new THREE.Vector3(0.1, 0.25, 0), new THREE.Vector3(0, 0, -1));
+    const tip = ray.at(1.98, new THREE.Vector3());
+    const near = () => findNearFieldAsset(picker!.assets, tip, 0.03);
+    const originalIndex = geometry.index?.array.slice();
+    expect(picker.pickHit(ray)?.distance).toBe(2);
+    expect(picker.collectSelectionHits(ray)[0].distance).toBe(2);
+    expect(near()?.distance).toBeCloseTo(0.02);
+    expect(geometry.index?.array).toEqual(originalIndex);
+    expect(geometry.drawRange).toEqual({start: 0, count: Infinity});
+
+    geometry.setDrawRange(3072, 3072);
+    expect(picker.pickHit(ray)).toBeNull();
+    expect(near()).toBeNull();
+    geometry.translate(0, 1, 0);
+    expect(picker.collectSelectionHits(ray)[0].distance).toBe(2);
+    expect(near()?.distance).toBeCloseTo(0.02);
+    mesh.material.side = THREE.BackSide;
+    expect(picker.pickHit(ray)).toBeNull();
+    expect(picker.collectSelectionHits(ray)).toHaveLength(1);
+  });
+
   it('uses displayed surfaces and world-space tolerance for near targeting', () => {
     const asset = makeAsset(-2);
     asset.root.scale.set(2, 1, 0.5);
@@ -1748,6 +1777,25 @@ describe('SAM3D workspace two-hand scaling', () => {
     expect(gizmo.onSelectStart({source: {controller: makeController()}})).toBe(false);
     gizmo.dispose();
     scene.clear();
+  });
+
+  it('tracks the target under a moving parent without visiting unrelated panels', () => {
+    const scene = new THREE.Group();
+    const parent = new THREE.Group();
+    const panel = new THREE.Group();
+    const target = new THREE.Group();
+    scene.add(parent);
+    parent.add(panel, target);
+    const gizmo = new TransformGizmoController({sceneRoot: scene});
+    gizmo.setTarget(target);
+    const update = vi.spyOn(panel, 'updateMatrix');
+    parent.rotation.z = Math.PI / 2;
+    target.position.x = 2;
+    gizmo.update();
+    expect(gizmo.root.position.y).toBeCloseTo(2);
+    expect(gizmo.root.quaternion.angleTo(parent.quaternion)).toBeCloseTo(0);
+    expect(update).not.toHaveBeenCalled();
+    gizmo.dispose();
   });
 
   it('grabs and drags the white translation ball in XR without a ray hit', () => {

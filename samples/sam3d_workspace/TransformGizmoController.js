@@ -43,6 +43,8 @@ export class TransformGizmoController {
     this.sceneRoot.add(this.root);
 
     this.handles = [];
+    this.controllerPositions = [];
+    this.handleLocalPoint = new THREE.Vector3();
     this.target = null;
     this.enabled = false;
     this.activeInteraction = null;
@@ -57,8 +59,6 @@ export class TransformGizmoController {
     this.parentWorldQuaternion = new THREE.Quaternion();
     this.parentWorldScale = new THREE.Vector3();
     this.parentWorldPosition = new THREE.Vector3();
-    this.parentWorldMatrix = new THREE.Matrix4();
-    this.parentWorldMatrixInverse = new THREE.Matrix4();
     this.controllerOrigin = new THREE.Vector3();
     this.controllerDirection = new THREE.Vector3();
     this.cameraDirection = new THREE.Vector3();
@@ -243,25 +243,21 @@ export class TransformGizmoController {
 
 
   updateTargetWorldPose() {
-    this.target.updateMatrixWorld(true);
-    this.target.getWorldPosition(this.targetWorldPosition);
-    this.target.getWorldQuaternion(this.targetWorldQuaternion);
-    this.target.getWorldScale(this.targetWorldScale);
+    // Refresh the target chain without traversing unrelated assets and panels.
+    this.target.updateWorldMatrix(true, true, true);
+    this.target.matrixWorld.decompose(
+      this.targetWorldPosition, this.targetWorldQuaternion, this.targetWorldScale
+    );
     if (this.target.parent) {
-      this.target.parent.updateMatrixWorld(true);
       this.target.parent.matrixWorld.decompose(
         this.parentWorldPosition,
         this.parentWorldQuaternion,
         this.parentWorldScale
       );
-      this.parentWorldMatrix.copy(this.target.parent.matrixWorld);
-      this.parentWorldMatrixInverse.copy(this.parentWorldMatrix).invert();
     } else {
       this.parentWorldPosition.set(0, 0, 0);
       this.parentWorldQuaternion.identity();
       this.parentWorldScale.set(1, 1, 1);
-      this.parentWorldMatrix.identity();
-      this.parentWorldMatrixInverse.identity();
     }
   }
 
@@ -386,9 +382,8 @@ export class TransformGizmoController {
     if (!point || !this.enabled || !this.root.visible) return false;
     const handle = this.handles.find((mesh) => mesh.visible && mesh.userData?.transformHandle?.type === 'move');
     if (!handle) return false;
-    handle.updateWorldMatrix(true, false);
-    const local = handle.worldToLocal(point.clone());
-    const scale = handle.getWorldScale(new THREE.Vector3());
+    const local = handle.worldToLocal(this.handleLocalPoint.copy(point));
+    const scale = handle.getWorldScale(this.tmpScale);
     const minScale = Math.min(Math.abs(scale.x), Math.abs(scale.y), Math.abs(scale.z));
     return minScale > 0 && local.length() <= MOVE_HANDLE_RADIUS + tolerance / minScale;
   }
@@ -579,11 +574,12 @@ export class TransformGizmoController {
   }
 
   updateHandleVisualState() {
-    const controllerPositions = [];
+    const controllerPositions = this.controllerPositions;
+    let count = 0;
     if (xb.core.renderer?.xr?.isPresenting) {
       for (const controller of xb.core.input?.controllers || []) {
-        controller.updateMatrixWorld?.(true);
-        controllerPositions.push(controller.getWorldPosition(new THREE.Vector3()));
+        controller.getWorldPosition(controllerPositions[count] ??= new THREE.Vector3());
+        count++;
       }
     }
 
@@ -591,7 +587,10 @@ export class TransformGizmoController {
       const meshHandle = mesh.userData?.transformHandle;
       if (!meshHandle) continue;
       const isActive = this.activeInteraction?.handle?.name === meshHandle.name;
-      const isNear = !isActive && controllerPositions.some((position) => this.getHandleProximityScore(mesh, position) < Infinity);
+      let isNear = false;
+      for (let i = 0; !isActive && !isNear && i < count; i++) {
+        isNear = this.getHandleProximityScore(mesh, controllerPositions[i]) < Infinity;
+      }
       mesh.material.opacity = isActive ? ACTIVE_OPACITY : isNear ? HOVER_OPACITY : HANDLE_OPACITY;
       mesh.scale.setScalar(isActive ? 1.1 : isNear ? 1.04 : 1.0);
     }
@@ -600,7 +599,7 @@ export class TransformGizmoController {
   getHandleProximityScore(mesh, controllerWorld) {
     const handle = mesh.userData?.transformHandle;
     if (!handle) return Infinity;
-    const localPoint = mesh.worldToLocal(controllerWorld.clone());
+    const localPoint = mesh.worldToLocal(this.handleLocalPoint.copy(controllerWorld));
 
     if (handle.type === 'rotate') {
       const radial = Math.sqrt(localPoint.x * localPoint.x + localPoint.y * localPoint.y);
