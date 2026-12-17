@@ -499,11 +499,25 @@ export class MeshSelectionController {
     // The idle brush preview has a separate material from the active stroke.
     // Keep both in sync when the user switches between Keep and Drop.
     this.idlePreviewMaterial?.color?.set(color);
-    if (!this.sculptMesh) {
+    if (USE_DEBUG_SPHERE_BRUSH && this.sculptSphereMaterial) {
+      // Replace the active brush material on mode changes. Updating the color
+      // in place can leave an already-created instanced stroke using the color
+      // from the mode that created its material.
+      const previousMaterial = this.sculptSphereMaterial;
+      const nextMaterial = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: previousMaterial.opacity,
+        depthWrite: false,
+      });
+      this.sculptSphereMaterial = nextMaterial;
+      if (this.sculptMesh) {
+        this.sculptMesh.material = nextMaterial;
+      }
+      previousMaterial.dispose();
       return;
     }
-    if (USE_DEBUG_SPHERE_BRUSH) {
-      this.sculptSphereMaterial?.color?.set(color);
+    if (!this.sculptMesh) {
       return;
     }
     this.sculptMesh.material.color.set(color);
