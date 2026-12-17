@@ -15,6 +15,8 @@ import {
 import {findWorkspaceCardAimHit, updateWorkspaceRayVisual} from './WorkspaceRayVisuals.js';
 import {DEFAULT_OUTLINE_OPTIONS} from './WorkspaceAssetOutline.js';
 import {WorkspaceAssetChooser} from './WorkspaceAssetChooser.js';
+import {WorkspaceAssetToolbox} from './WorkspaceAssetToolbox.js';
+import {WorkspaceToolboxPlacement} from './WorkspaceToolboxPlacement.js';
 import {
   canClaimWorkspaceScale,
   isTransformSourceHeld,
@@ -32,7 +34,7 @@ const DEBUG_UI = xb.getUrlParamBool('debugUi', false);
 const PAINT_DRAG_DISTANCE_SQUARED = 0.015 ** 2;
 // Workspace interaction defaults. Change the selection mode to compare the prototypes.
 const WORKSPACE_INTERACTION_SETTINGS = {
-  selectionMode: 'cycle', // 'near', 'chooser', 'cycle', or 'nearest'
+  selectionMode: 'chooser', // 'near', 'chooser', 'cycle', or 'nearest'
   nearFieldEnabled: true, // Also enable near targeting with chooser or cycle.
   nearFieldTolerance: 0.035, // Meters from the index fingertip to the surface.
   nearFieldExitPadding: 0.01, // Extra meters before releasing an existing near hover.
@@ -74,6 +76,7 @@ ${suffix}`;
 const MODE_GENERATE_COLOR = '#2563eb';
 const MODE_SEGMENT_COLOR = '#0f766e';
 const MODE_COMPOSE_COLOR = '#7c3aed';
+const WORKSPACE_MODES = ['generate', 'segment', 'compose'];
 const ENABLE_DEV_UI_SWITCH = xb.getUrlParamBool('enableDevUiSwitch', false) || DEBUG_UI;
 const ENABLE_ROCK_GESTURE_RECALL = xb.getUrlParamBool('enableRockGestureRecall', false);
 const KEYBOARD_PROMPT_INPUT = xb.getUrlParamBool('keyboardPromptInput', false);
@@ -88,6 +91,7 @@ const DEFAULT_IMPORTED_ASSET_SCALE = 0.3;
 const SHOW_FULL_TRANSFORM_GIZMO = xb.getUrlParamBool('showFullTransformGizmo', false);
 const WORKSPACE_PANEL_KEYS = [
   'mainPanel', 'selectionPanel', 'transformPanel', 'libraryPanel', 'userFlowPanel',
+  'assetToolboxCard',
 ];
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const IDENTITY_MATRIX_ARRAY = new THREE.Matrix4().toArray();
@@ -207,6 +211,13 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.activeNanobananaCompositeResultIndex = 0;
     this.devUiSwitchEnabled = ENABLE_DEV_UI_SWITCH;
     this.userFlowMode = 'generate';
+    this.workspaceModeTransition = null;
+    this.workspaceModeCaptureDepth = 0;
+    this.toolboxPlacement = new WorkspaceToolboxPlacement();
+    this.toolboxViewerWorld = new THREE.Matrix4();
+    this.toolboxLocalPosition = new THREE.Vector3();
+    this.toolboxParentRotation = new THREE.Quaternion();
+    this.segmentPreviewInitialized = new WeakSet();
     this.userFlowWorkspaceId = null;
     this.userFlowAwaitingPromptConfirmation = false;
     this.recordingPurpose = 'prompt';
@@ -223,6 +234,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.isPollingJobs = false;
     this.gizmoUiSuppressionActive = false;
     this.gizmoUiSuppressionController = null;
+    this.assetToolboxTransformSuppressed = false;
     this.handledCompletedJobIds = new Set();
     this.activeJobs = new Map();
     this.jobGroupState = new Map();
@@ -274,6 +286,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.addLights();
     this.createWorkspaceUI();
     this.createPromptKeyboard();
+    this.toolboxPlacement.setUiCards([
+      this.mainPanel,
+      this.selectionPanel,
+      this.transformPanel,
+      this.libraryPanel,
+      this.userFlowPanel,
+      this.promptKeyboardCard,
+    ]);
     this.createSelectionController();
     this.createAssetInteractionController();
     this.stopRayPresentation = xb.core.onInteractionFrame(() => {
@@ -316,7 +336,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
           : 'Ready. Capture a screenshot, record a prompt, or edit it manually.'
         : this.baselineUiEnabled
           ? 'Nano Banana reference mode. Capture a screenshot and record a prompt to generate an image.'
-          : 'Generate mode. Use push-to-talk to describe the object you want to generate.'
+          : 'Ready.'
     );
   }
 
@@ -1061,8 +1081,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.userFlowPanel = new WorkspaceCard({
       width: 0.54,
-      height: 0.94,
-      backgroundColor: '#111827EE',
+      height: this.baselineUiEnabled ? 0.94 : 0.72,
+      backgroundColor: '#0b1220F2',
       draggable: true,
       useBorderlessShader: false,
       useDefaultPosition: false,
@@ -1075,16 +1095,21 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.captureInitialUiTransform('userFlowPanel', this.userFlowPanel);
     const userGrid = this.userFlowPanel.addGrid();
-    this.userFlowModeText = userGrid.addRow({weight: 0.1}).addText({
-      text: 'Generate',
-      fontSizeDp: 24,
-      fontColor: '#dbeafe',
+    this.userFlowModeText = userGrid.addRow({weight: 0.07}).addText({
+      text: this.baselineUiEnabled ? 'Generate' : 'SAM3D WORKSPACE',
+      fontSizeDp: this.baselineUiEnabled ? 24 : 20,
+      fontColor: this.baselineUiEnabled ? '#dbeafe' : '#cbd5e1',
     });
+    if (!this.baselineUiEnabled) {
+      this.workspaceModeNavigationRow = userGrid.addRow({weight: 0.12}).element;
+      this.createWorkspaceModeNavigation(this.workspaceModeNavigationRow);
+    }
 
-    this.userFlowDetailText = userGrid.addRow({weight: 0.14}).addText({
+    this.userFlowDetailRow = userGrid.addRow({weight: 0.16});
+    this.userFlowDetailText = this.userFlowDetailRow.addText({
       text: '',
-      fontSizeDp: 16,
-      fontColor: '#e5e7eb',
+      fontSizeDp: 18,
+      fontColor: '#cbd5e1',
       anchorX: 'left',
       anchorY: 'top',
       textAlign: 'left',
@@ -1093,10 +1118,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
       paddingY: 0.01,
     });
 
-    this.userFlowStatusText = userGrid.addRow({weight: 0.14}).addText({
+    this.userFlowStatusRow = userGrid.addRow({weight: 0.11});
+    this.userFlowStatusText = this.userFlowStatusRow.addText({
       text: '',
       fontSizeDp: 15,
-      fontColor: '#fde68a',
+      fontColor: '#93c5fd',
       anchorX: 'left',
       anchorY: 'top',
       textAlign: 'left',
@@ -1105,7 +1131,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       paddingY: 0.01,
     });
 
-    const userPreviewRow = userGrid.addRow({weight: 0.18});
+    const userPreviewRow = this.userFlowPreviewRow = userGrid.addRow({weight: 0.18});
     this.userFlowPreviewPanel = userPreviewRow.addPanel({
       backgroundColor: '#0f172acc',
       height: 0.94,
@@ -1122,7 +1148,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.userFlowPreviewPanel.visible = false;
     this.userFlowPreviewPanel.updateLayouts();
 
-    const userReferenceGalleryRow = userGrid.addRow({weight: 0.12});
+    const userReferenceGalleryRow = this.userFlowReferenceGalleryRow = userGrid.addRow({weight: 0.12});
     this.userFlowReferenceGalleryPanel = userReferenceGalleryRow.addPanel({
       backgroundColor: '#0f172acc',
       height: 0.94,
@@ -1155,14 +1181,16 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.userFlowReferenceGalleryPanel.updateLayouts();
 
     this.userFlowButtons = [];
+    this.userFlowButtonRows = [];
     for (let rowIndex = 0; rowIndex < 5; rowIndex++) {
       const row = userGrid.addRow({weight: 0.1});
+      this.userFlowButtonRows.push(row.element);
       for (let colIndex = 0; colIndex < 2; colIndex++) {
         const button = row.addCol({weight: 0.5}).addTextButton({
           text: '',
           backgroundColor: '#1f2937',
           fontColor: '#ffffff',
-          fontSizeDp: 15,
+          fontSizeDp: 17,
           opacity: 0.98,
           width: 0.88,
           height: 0.58,
@@ -1172,6 +1200,23 @@ export class Sam3dWorkspaceScene extends xb.Script {
         this.userFlowButtons.push(button);
       }
     }
+
+    const composeRow = userGrid.addRow({weight: 0.12});
+    this.userFlowComposeRow = composeRow.element;
+    this.userFlowComposeButton = composeRow.addTextButton({
+      text: 'Compose Workspace',
+      backgroundColor: MODE_COMPOSE_COLOR,
+      fontColor: '#ffffff',
+      fontSizeDp: 19,
+      opacity: 0.98,
+      width: 0.92,
+      height: 0.68,
+    });
+    this.userFlowComposeButton.visible = false;
+    this.userFlowComposeButton.onTriggered = () => {
+      if (!this.workspaceModeTransition) this.composeUserFlowWorkspace();
+    };
+    this.userFlowComposeRow.style.display = 'none';
 
     const userFooterRow = userGrid.addRow({weight: 0.1});
     userFooterRow.addCol({weight: 0.68}).addText({
@@ -1199,7 +1244,180 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.userFlowPanel.updateLayouts();
 
+    if (!this.baselineUiEnabled) {
+      this.assetToolbox = new WorkspaceAssetToolbox((action, assetId) =>
+        this.handleAssetToolboxAction(action, assetId)
+      );
+      this.assetToolboxCard = this.assetToolbox.card;
+      this.add(this.assetToolboxCard);
+      this.updateAssetToolbox();
+    }
     this.scaleWorkspaceButtons(UI_BUTTON_SCALE_FACTOR);
+  }
+
+  updateAssetToolbox() {
+    if (!this.assetToolbox) return;
+    const asset = this.activeAssetId && this.getAssetRoot(this.activeAssetId)
+      ? this.getAssetRecord(this.activeAssetId) : null;
+    const index = asset ? this.workspaceState.assets.indexOf(asset) : -1;
+    this.assetToolbox.update({
+      assetId: asset?.assetId || null,
+      assetLabel: index >= 0 ? `Asset ${index + 1} / ${this.workspaceState.assets.length}` : 'Asset',
+      mode: this.userFlowMode,
+      paintEnabled: this.isSelectionMode,
+      paintMode: this.selectionController?.getPaintMode?.() || 'discard',
+      viewMode: asset?.viewMode || 'full',
+      brushRadius: this.selectionController?.getBrushRadius?.(),
+      visible: !this.debugUiEnabled && this.workspaceModeCaptureDepth === 0 &&
+        this.toolboxPlacementAvailable !== false && !this.assetToolboxTransformSuppressed,
+      interactive: !this.gizmoUiSuppressionActive && !this.workspaceModeTransition,
+      chooserOpen: !!this.assetChooser?.group,
+    });
+  }
+
+  updateToolboxPlacement(frame, time) {
+    if (!this.assetToolbox) return;
+    if (!this.activeAssetId) {
+      this.toolboxPlacement.update(null, null);
+      return;
+    }
+    if (this.debugUiEnabled || this.workspaceModeCaptureDepth > 0) return;
+    const camera = xb.core?.camera;
+    if (!camera) return;
+    const xr = xb.core?.renderer?.xr;
+    if (xr?.isPresenting) {
+      const referenceSpace = xr.getReferenceSpace?.();
+      const pose = referenceSpace && frame?.getViewerPose?.(referenceSpace);
+      if (!pose) {
+        this.toolboxPlacement.update(this.activeAssetId, null);
+        if (this.toolboxPlacementAvailable !== false) {
+          this.toolboxPlacementAvailable = false;
+          this.updateAssetToolbox();
+        }
+        return;
+      }
+      this.toolboxViewerWorld.fromArray(pose.transform.matrix);
+      if (camera.parent) {
+        camera.parent.updateWorldMatrix(true, false);
+        this.toolboxViewerWorld.premultiply(camera.parent.matrixWorld);
+      }
+    } else {
+      camera.updateWorldMatrix(true, false);
+      this.toolboxViewerWorld.copy(camera.matrixWorld);
+    }
+    const placement = this.toolboxPlacement.update(
+      this.activeAssetId, this.toolboxViewerWorld, this.assetToolbox.interactingSources.size > 0, time
+    );
+    const available = !!placement;
+    if (available !== this.toolboxPlacementAvailable) {
+      this.toolboxPlacementAvailable = available;
+      this.updateAssetToolbox();
+    }
+    if (!placement) return;
+    const card = this.assetToolboxCard;
+    this.toolboxLocalPosition.copy(placement.position);
+    card.parent?.worldToLocal(this.toolboxLocalPosition);
+    card.position.copy(this.toolboxLocalPosition);
+    card.quaternion.copy(placement.rotation);
+    if (card.parent) {
+      card.parent.getWorldQuaternion(this.toolboxParentRotation).invert();
+      card.quaternion.premultiply(this.toolboxParentRotation);
+    }
+  }
+
+  handleAssetToolboxAction(action, assetId) {
+    if (!assetId || assetId !== this.activeAssetId || !this.getAssetRoot(assetId) ||
+        this.debugUiEnabled || this.assetChooser?.group || this.workspaceModeTransition ||
+        this.findTransformGizmoSuppressionController()) return;
+    switch (action) {
+      case 'paint':
+        if (this.userFlowMode === 'segment') this.toggleSelectionMode();
+        break;
+      case 'paintMode':
+        if (this.userFlowMode === 'segment' && this.isSelectionMode) this.togglePaintMode();
+        break;
+      case 'brushDown':
+      case 'brushUp':
+        if (this.userFlowMode === 'segment' && this.isSelectionMode) {
+          this.stepBrushPreset(action === 'brushDown' ? -1 : 1);
+        }
+        break;
+      case 'preview':
+        if (this.userFlowMode === 'segment') this.toggleActiveAssetViewMode();
+        break;
+      case 'duplicate':
+        if (this.userFlowMode === 'compose') {
+          this.duplicateActiveAsset().catch((error) => {
+            console.error('Asset duplication failed.', error);
+            this.setStatus('Could not duplicate the asset.');
+          });
+        }
+        break;
+      case 'hand':
+        this.resetActiveAssetToHand();
+        break;
+      case 'confirmDelete':
+        this.deleteActiveAssetFromWorkspace();
+        break;
+    }
+    this.updateAssetToolbox();
+  }
+
+  createWorkspaceModeNavigation(parent = this.userFlowPanel) {
+    const card = new xb.UIPanel({
+      style: {
+        width: '100%', height: 64, flexShrink: 0,
+        flexDirection: 'row', padding: 6, gap: 8,
+        backgroundColor: '#111827', borderRadius: 10,
+      },
+    });
+    this.workspaceModeButtons = new Map();
+    for (const mode of WORKSPACE_MODES) {
+      const label = mode[0].toUpperCase() + mode.slice(1);
+      const button = new xb.UIButton({
+        label,
+        onClick: () => void this.switchWorkspaceMode(mode),
+        style: {
+          flexBasis: 0, flexGrow: 1, fontSize: 24, borderRadius: 6,
+          color: '#ffffff',
+          borderColor: '#bfdbfe',
+          ':disabled': {opacity: 0.55},
+        },
+      });
+      this.workspaceModeButtons.set(mode, button);
+      card.add(button);
+    }
+    this.workspaceModeCard = card;
+    parent.add(card);
+    this.updateWorkspaceModeNavigation();
+  }
+
+  updateWorkspaceModeNavigation() {
+    this.updateAssetToolbox();
+    const card = this.workspaceModeCard;
+    if (!card) return;
+    card.visible = !this.debugUiEnabled && this.workspaceModeCaptureDepth === 0;
+    const acceptsInput = card.visible && !this.gizmoUiSuppressionActive;
+    if (!this.assetChooser?.group) card.xb.pointerEvents = acceptsInput ? 'auto' : 'none';
+    card.xb.interactionEnabled = acceptsInput;
+    const hasAssets = this.workspaceState.assets.length > 0;
+    for (const [mode, button] of this.workspaceModeButtons) {
+      const active = mode === this.userFlowMode;
+      const label = mode[0].toUpperCase() + mode.slice(1);
+      const ariaLabel = active ? label + ', current mode' : label;
+      const backgroundColor = active
+        ? mode === 'generate'
+          ? MODE_GENERATE_COLOR
+          : mode === 'segment'
+            ? MODE_SEGMENT_COLOR
+            : MODE_COMPOSE_COLOR
+        : '#334155';
+      const borderWidth = active ? 2 : 0;
+      if (button.ariaLabel !== ariaLabel) button.ariaLabel = ariaLabel;
+      if (button.style.backgroundColor !== backgroundColor) button.style.backgroundColor = backgroundColor;
+      if (button.style.borderWidth !== borderWidth) button.style.borderWidth = borderWidth;
+      button.disabled = !!this.workspaceModeTransition || (!hasAssets && mode !== 'generate');
+    }
   }
 
   scaleWorkspaceButtons(factor = 1) {
@@ -1268,6 +1486,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.setPanelInteractionEnabled(this.transformPanel, visible);
     this.setPanelInteractionEnabled(this.libraryPanel, visible);
     this.setPanelInteractionEnabled(this.userFlowPanel, !visible);
+    this.updateWorkspaceModeNavigation();
   }
 
   setWorkspaceUiSuppressed(suppressed, controller = null) {
@@ -1280,6 +1499,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.gizmoUiSuppressionActive = suppressed;
     this.gizmoUiSuppressionController = suppressed ? controller : null;
+    this.updateWorkspaceModeNavigation();
 
     const panels = [
       this.mainPanel,
@@ -1324,6 +1544,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   updateTransformGizmoUiSuppression() {
+    const transformActive = !!(
+      this.transformGizmoController?.isInteracting() || this.twoHandScaleController?.isActive()
+    );
+    if (transformActive !== this.assetToolboxTransformSuppressed) {
+      this.assetToolboxTransformSuppressed = transformActive;
+      this.updateAssetToolbox();
+    }
+
     const suppressionController = this.findTransformGizmoSuppressionController();
     if (suppressionController) {
       this.setWorkspaceUiSuppressed(true, suppressionController);
@@ -2000,6 +2228,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     } else if (this.userFlowPreviewPanel) {
       this.userFlowPreviewPanel.visible = false;
     }
+    this.updateUserFlowPanelRows();
   }
 
   updateUserFlowReferenceGallery(imageSources = []) {
@@ -2020,6 +2249,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     });
 
     this.userFlowReferenceGalleryPanel.updateLayouts?.();
+    this.updateUserFlowPanelRows();
   }
 
   configureUserFlowButton(index, {
@@ -2049,6 +2279,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   updateUserFlowUi() {
+    this.updateWorkspaceModeNavigation();
     if (this.debugUiEnabled || !this.userFlowPanel) {
       return;
     }
@@ -2066,26 +2297,22 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     const SLOT_PRIMARY_LEFT = 0;
     const SLOT_PRIMARY_RIGHT = 1;
-    const SLOT_PREVIOUS = 2;
-    const SLOT_NEXT = 3;
     const SLOT_SECONDARY_LEFT = 4;
     const SLOT_SECONDARY_RIGHT = 5;
-    const SLOT_MODE_BACK = 6;
-    const SLOT_MODE_FORWARD = 7;
-    const SLOT_DELETE = 8;
-    const SLOT_RESET = 9;
 
     for (let i = 0; i < this.userFlowButtons.length; i++) {
       this.configureUserFlowButton(i, {visible: false});
     }
+    this.userFlowComposeButton.visible = false;
+    this.userFlowComposeRow.style.display = 'none';
 
     if (this.userFlowMode === 'generate') {
-      this.userFlowModeText.text = 'Generate';
+      this.userFlowModeText.text = 'SAM3D WORKSPACE';
       this.userFlowDetailText.text = waitingForConfirm
-        ? `Prompt: ${this.currentPrompt || '(empty)'}\nReview the prompt, then confirm or cancel.`
+        ? `Review prompt:\n${this.currentPrompt || '(empty)'}`
         : this.isKeyboardPromptFlowActive()
-          ? `Generated assets: ${assetCount}\nCapture screen, type a prompt, then press Enter to review it.${hasAssets ? '\nTap an object to select it.' : ''}`
-          : `Generated assets: ${assetCount}\nCapture screen, push to talk, then review the prompt before generating.${hasAssets ? '\nTap an object to select it.' : ''}`;
+          ? `${assetCount} assets\nDescribe an object, then press Enter to review.${hasAssets ? '\nSelect an object to edit it.' : ''}`
+          : `${assetCount} assets\nDescribe an object, then review before generating.${hasAssets ? '\nSelect an object to edit it.' : ''}`;
 
       this.configureUserFlowButton(SLOT_PRIMARY_LEFT, {
         text: this.getUserFlowPromptActionLabel(waitingForConfirm),
@@ -2093,7 +2320,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         onTriggered: () => this.handleUserFlowRecordAction(),
       });
       this.configureUserFlowButton(SLOT_PRIMARY_RIGHT, {
-        text: 'Capture Screen',
+        text: 'Capture',
         backgroundColor: '#0f766e',
         onTriggered: () => this.handleUserFlowCaptureAction(),
         visible: !waitingForConfirm,
@@ -2110,146 +2337,39 @@ export class Sam3dWorkspaceScene extends xb.Script {
         onTriggered: () => this.cancelUserFlowGeneratePrompt(),
         visible: waitingForConfirm,
       });
-      this.configureUserFlowButton(SLOT_PREVIOUS, {
-        text: 'Previous',
-        backgroundColor: hasAssets ? '#334155' : '#1f2937',
-        onTriggered: () => this.stepActiveAsset(-1),
-        visible: hasAssets,
-      });
-      this.configureUserFlowButton(SLOT_NEXT, {
-        text: 'Next',
-        backgroundColor: hasAssets ? '#334155' : '#1f2937',
-        onTriggered: () => this.stepActiveAsset(1),
-        visible: hasAssets,
-      });
-      this.configureUserFlowButton(SLOT_MODE_FORWARD, {
-        text: 'To Segment',
-        backgroundColor: hasAssets ? MODE_SEGMENT_COLOR : '#1f2937',
-        onTriggered: () => this.enterSegmentMode(),
-      });
-      this.configureUserFlowButton(SLOT_DELETE, {
-        text: 'Delete Asset',
-        backgroundColor: hasAssets ? '#b91c1c' : '#1f2937',
-        onTriggered: () => this.deleteActiveAssetFromWorkspace(),
-        visible: hasAssets,
-      });
-      this.configureUserFlowButton(SLOT_RESET, {
-        text: 'Reset',
-        backgroundColor: hasAssets ? '#0f766e' : '#1f2937',
-        onTriggered: (controllerId) => this.resetActiveAssetToHand(controllerId),
-        visible: hasAssets,
-      });
     } else if (this.userFlowMode === 'segment') {
-      this.userFlowModeText.text = 'Segment';
-      const brushRadius = this.selectionController?.getBrushRadius?.() || 0;
+      this.userFlowModeText.text = 'SAM3D WORKSPACE';
       this.userFlowDetailText.text =
-        `${activeAssetInfo}\nTap an object to select it. Use Paint to mark what to keep or discard.\nBrush: ${brushRadius.toFixed(2)}m`;
-
-      this.configureUserFlowButton(SLOT_PRIMARY_LEFT, {
-        text: this.isSelectionMode ? 'Paint: ON' : 'Paint: OFF',
-        backgroundColor: this.isSelectionMode ? '#0f766e' : '#374151',
-        onTriggered: () => this.toggleSelectionMode(),
-      });
-      this.configureUserFlowButton(SLOT_PRIMARY_RIGHT, {
-        text: this.selectionController?.getPaintMode?.() === 'keep' ? 'Mode: Keep' : 'Mode: Drop',
-        backgroundColor: this.selectionController?.getPaintMode?.() === 'keep' ? '#166534' : '#991b1b',
-        onTriggered: () => this.togglePaintMode(),
-      });
-      this.configureUserFlowButton(SLOT_PREVIOUS, {
-        text: 'Previous',
-        backgroundColor: hasAssets ? '#334155' : '#1f2937',
-        onTriggered: () => this.stepActiveAsset(-1),
-      });
-      this.configureUserFlowButton(SLOT_NEXT, {
-        text: 'Next',
-        backgroundColor: hasAssets ? '#334155' : '#1f2937',
-        onTriggered: () => this.stepActiveAsset(1),
-      });
-      this.configureUserFlowButton(SLOT_SECONDARY_LEFT, {
-        text: 'Brush -',
-        backgroundColor: '#475569',
-        onTriggered: () => this.stepBrushPreset(-1),
-      });
-      this.configureUserFlowButton(SLOT_SECONDARY_RIGHT, {
-        text: 'Brush +',
-        backgroundColor: '#475569',
-        onTriggered: () => this.stepBrushPreset(1),
-      });
-      this.configureUserFlowButton(SLOT_MODE_BACK, {
-        text: 'To Generate',
-        backgroundColor: MODE_GENERATE_COLOR,
-        onTriggered: () => this.enterGenerateMode(),
-      });
-      this.configureUserFlowButton(SLOT_MODE_FORWARD, {
-        text: 'To Compose',
-        backgroundColor: hasAssets ? MODE_COMPOSE_COLOR : '#1f2937',
-        onTriggered: () => this.enterComposeMode(),
-      });
-      this.configureUserFlowButton(SLOT_DELETE, {
-        text: 'Delete Asset',
-        backgroundColor: hasAssets ? '#b91c1c' : '#1f2937',
-        onTriggered: () => this.deleteActiveAssetFromWorkspace(),
-        visible: hasAssets,
-      });
-      this.configureUserFlowButton(SLOT_RESET, {
-        text: 'Reset',
-        backgroundColor: hasAssets ? '#0f766e' : '#1f2937',
-        onTriggered: (controllerId) => this.resetActiveAssetToHand(controllerId),
-        visible: hasAssets,
-      });
+        `${activeAssetInfo}\nPaint the selected object with its toolbox.`;
     } else if (this.userFlowMode === 'compose') {
-      this.userFlowModeText.text = 'Compose';
+      this.userFlowModeText.text = 'SAM3D WORKSPACE';
       this.userFlowDetailText.text =
-        `${activeAssetInfo}\nTap an object to select it. Arrange the workspace, then compose.`;
-
-      this.configureUserFlowButton(SLOT_PRIMARY_LEFT, {
-        text: 'Duplicate',
-        backgroundColor: hasAssets ? '#475569' : '#1f2937',
-        onTriggered: () => this.duplicateActiveAsset(),
-        visible: hasAssets,
-      });
-
-      this.configureUserFlowButton(SLOT_PREVIOUS, {
-        text: 'Previous',
-        backgroundColor: hasAssets ? '#334155' : '#1f2937',
-        onTriggered: () => this.stepActiveAsset(-1),
-      });
-      this.configureUserFlowButton(SLOT_NEXT, {
-        text: 'Next',
-        backgroundColor: hasAssets ? '#334155' : '#1f2937',
-        onTriggered: () => this.stepActiveAsset(1),
-      });
-      this.configureUserFlowButton(SLOT_MODE_BACK, {
-        text: 'To Segment',
-        backgroundColor: MODE_SEGMENT_COLOR,
-        onTriggered: () => this.enterSegmentMode({
-          preserveActive: true,
-          statusText: 'Segment mode resumed. Continue refining selections.',
-        }),
-      });
-      this.configureUserFlowButton(SLOT_MODE_FORWARD, {
-        text: 'Compose',
-        backgroundColor: hasAssets ? MODE_COMPOSE_COLOR : '#1f2937',
-        onTriggered: () => this.composeUserFlowWorkspace(),
-      });
-      this.configureUserFlowButton(SLOT_DELETE, {
-        text: 'Delete Asset',
-        backgroundColor: hasAssets ? '#b91c1c' : '#1f2937',
-        onTriggered: () => this.deleteActiveAssetFromWorkspace(),
-        visible: hasAssets,
-      });
-      this.configureUserFlowButton(SLOT_RESET, {
-        text: 'Reset',
-        backgroundColor: hasAssets ? '#0f766e' : '#1f2937',
-        onTriggered: (controllerId) => this.resetActiveAssetToHand(controllerId),
-        visible: hasAssets,
-      });
+        `${activeAssetInfo}\nArrange the assets, then submit a workspace composition.`;
+      this.userFlowComposeButton.visible = hasAssets;
+      this.userFlowComposeRow.style.display = hasAssets ? 'flex' : 'none';
     }
 
     // Asset navigation in the primary headset flow is spatial: point at the
     // object to select it. Sequential navigation remains available in Debug UI.
-    this.configureUserFlowButton(SLOT_PREVIOUS, {visible: false});
-    this.configureUserFlowButton(SLOT_NEXT, {visible: false});
+    this.updateUserFlowPanelRows();
+  }
+
+  updateUserFlowPanelRows() {
+    const setDisplay = (row, visible) => {
+      if (!row?.style) return;
+      const display = visible ? 'flex' : 'none';
+      if (row.style.display !== display) row.style.display = display;
+    };
+    setDisplay(this.userFlowDetailRow?.element, !!this.userFlowDetailText?.text);
+    setDisplay(this.userFlowStatusRow?.element, !!this.userFlowStatusText?.text);
+    setDisplay(this.userFlowPreviewRow?.element, !!this.userFlowPreviewPanel?.visible);
+    setDisplay(this.userFlowReferenceGalleryRow?.element, !!this.userFlowReferenceGalleryPanel?.visible);
+    for (let rowIndex = 0; rowIndex < (this.userFlowButtonRows?.length || 0); rowIndex++) {
+      const hasVisibleButton = this.userFlowButtons
+        .slice(rowIndex * 2, rowIndex * 2 + 2)
+        .some((button) => button.visible);
+      setDisplay(this.userFlowButtonRows[rowIndex], hasVisibleButton);
+    }
   }
 
   createPromptKeyboard() {
@@ -2462,6 +2582,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
       },
       onStatus: (text) => this.setStatus(text),
     });
+    this.toolboxPlacement.setGizmo(
+      this.transformGizmoController.root,
+      this.transformGizmoController.occlusionBounds
+    );
   }
 
   createTwoHandScaleController() {
@@ -2677,6 +2801,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   updateSelectionUi() {
+    this.updateAssetToolbox();
     if (!this.selectionModeButton || !this.paintModeButton || !this.clearSelectionButton) {
       return;
     }
@@ -2964,6 +3089,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (this.userFlowStatusText) {
       this.userFlowStatusText.text = text;
     }
+    this.updateUserFlowPanelRows();
   }
 
   togglePromptEditor() {
@@ -3039,6 +3165,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     if (previewPanel) previewPanel.visible = false;
     if (referencePanel) referencePanel.visible = false;
+    this.workspaceModeCaptureDepth += 1;
+    this.updateWorkspaceModeNavigation();
     if (mainPreviewImage) loadImageIfChanged(mainPreviewImage, '');
     if (previewImage) loadImageIfChanged(previewImage, '');
     slotStates.forEach((slot) => {
@@ -3055,6 +3183,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       });
       if (previewPanel) previewPanel.visible = previewVisible;
       if (referencePanel) referencePanel.visible = referenceVisible;
+      this.workspaceModeCaptureDepth -= 1;
       this.updateUserFlowUi();
     };
 
@@ -3250,6 +3379,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     this.userFlowPreviewPanel.visible = true;
+    this.updateUserFlowPanelRows();
     if (this.userCapturePreviewTimer) {
       clearTimeout(this.userCapturePreviewTimer);
       this.userCapturePreviewTimer = null;
@@ -3270,6 +3400,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (this.userFlowPreviewPanel) {
       this.userFlowPreviewPanel.visible = false;
     }
+    this.updateUserFlowPanelRows();
   }
 
   async handleUserFlowPromptRecordingEnded() {
@@ -3495,6 +3626,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   removeAssetInstance(assetId) {
+    this.toolboxPlacement.removeAsset(assetId);
     this.assetChooser?.close();
     for (const [source, pending] of this.paintSelectionCandidates) {
       if (assetId === this.activeAssetId || assetId === pending.assetId) this.cancelPaintSelection(source);
@@ -3532,6 +3664,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.activeAssetId = null;
     }
 
+    this.updateAssetToolbox();
     this.updateTransformUi();
     this.syncTransformGizmo();
   }
@@ -3545,11 +3678,27 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   getDefaultPlacementForIndex(index) {
-    return {
-      x: ((index % 3) - 1) * 0.32,
-      y: 0.78,
-      z: -1.1 - Math.floor(index / 3) * 0.16,
-    };
+    const camera = xb.core?.camera;
+    const position = new THREE.Vector3();
+    const forward = new THREE.Vector3(0, 0, -1);
+    if (camera) {
+      camera.updateWorldMatrix(true, false);
+      position.setFromMatrixPosition(camera.matrixWorld);
+      camera.getWorldDirection(forward);
+      forward.y = 0;
+      if (forward.lengthSq() > 1e-6) forward.normalize();
+      else forward.set(0, 0, -1);
+    }
+    const right = new THREE.Vector3().crossVectors(forward, WORLD_UP).normalize();
+    const columnOffsets = [0, 0.32, -0.32];
+    const column = Math.max(0, index) % 3;
+    const row = Math.floor(Math.max(0, index) / 3);
+    position.addScaledVector(forward, 1.1 + row * 0.16)
+      .addScaledVector(right, columnOffsets[column]);
+    position.y = 0.78;
+    this.updateWorldMatrix(true, false);
+    this.worldToLocal(position);
+    return {x: position.x, y: position.y, z: position.z};
   }
 
   createAssetRecordFromResponse(asset, existingRecord = null) {
@@ -3684,6 +3833,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       derivedGroup.visible = showKeptOnly;
     }
 
+    this.toolboxPlacement.refreshAsset(assetId, this.getAssetRoot(assetId), model);
     this.assetInteractionController?.prepareOutline(assetId);
 
     this.updateSelectionUi();
@@ -4082,7 +4232,13 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     for (const asset of this.workspaceState.assets) {
-      this.setAssetViewMode(asset.assetId, 'kept-only');
+      const root = this.getAssetRoot(asset.assetId);
+      if (!root || this.segmentPreviewInitialized.has(root)) continue;
+      this.segmentPreviewInitialized.add(root);
+      // New, unedited assets need the retained preview when they first get a mask.
+      if (!asset.selections?.length && asset.viewMode !== 'kept-only') {
+        this.setAssetViewMode(asset.assetId, 'kept-only');
+      }
     }
     const nextActiveAssetId = preserveActive && this.activeAssetId
       ? this.activeAssetId
@@ -4092,24 +4248,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.selectionController?.setDrawMode(false);
     this.applyWorkspaceInteractionPolicy();
     this.updateSelectionUi();
-  }
-
-  async enterSegmentMode({
-    preserveActive = true,
-    statusText = 'Segment mode started. Choose what to keep on each asset.',
-  } = {}) {
-    if (!this.workspaceState.assets.length) {
-      this.setStatus('Generate at least one asset before continuing to segment mode.');
-      return;
-    }
-
-    await this.saveUserFlowWorkspaceOverwrite({createIfNeeded: true});
-    this.userFlowAwaitingPromptConfirmation = false;
-    this.userFlowMode = 'segment';
-    this.hideUserFlowCapturePreview();
-    this.applySegmentModeDefaults({preserveActive});
-    this.updateUserFlowUi();
-    this.setStatus(statusText);
   }
 
   applyComposeModeDefaults({preserveActive = false} = {}) {
@@ -4125,24 +4263,68 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.updateSelectionUi();
   }
 
-  async enterComposeMode() {
-    if (!this.workspaceState.assets.length) {
-      this.setStatus('No assets are available for compose mode.');
+  async switchWorkspaceMode(mode) {
+    if (!WORKSPACE_MODES.includes(mode) || mode === this.userFlowMode ||
+        this.debugUiEnabled || this.baselineUiEnabled || this.workspaceModeTransition ||
+        this.assetChooser?.group || this.findTransformGizmoSuppressionController()) return;
+    if (this.currentJobId) {
+      this.setStatus('Wait for the current job to finish before switching modes.');
+      return;
+    }
+    if (this.isRecordingPrompt || this.isKeyboardPromptCaptureActive ||
+        this.userFlowAwaitingPromptConfirmation || this.userFlowPromptCapturePromise) {
+      this.setStatus('Finish or cancel the current prompt before switching modes.');
+      return;
+    }
+    if (mode === 'generate') {
+      this.enterGenerateMode();
+      return;
+    }
+    const workspace = this.workspaceState;
+    if (!workspace.assets.length) {
+      this.setStatus('Generate an asset to start editing.');
       return;
     }
 
-    const restoredAssetIds = this.restorePersistentAssetTransforms();
-    await this.saveUserFlowWorkspaceOverwrite({createIfNeeded: true});
-    this.userFlowMode = 'compose';
-    this.applyComposeModeDefaults({preserveActive: true});
-    this.updateUserFlowUi();
-    this.setStatus(
-      restoredAssetIds.length
-        ? 'Compose mode started. Reset temporary preview pose for ' +
-            restoredAssetIds.length +
-            ' asset(s).'
-        : 'Compose mode started. Transform one asset at a time with the gizmo, then compose the workspace.'
-    );
+    const transition = {from: this.userFlowMode};
+    this.workspaceModeTransition = transition;
+    this.updateWorkspaceModeNavigation();
+    this.setStatus('Saving workspace before switching modes…');
+    const isCurrent = () => this.workspaceModeTransition === transition &&
+      this.workspaceState === workspace && this.userFlowMode === transition.from &&
+      !this.debugUiEnabled && workspace.assets.length > 0;
+    try {
+      const saved = await this.saveUserFlowWorkspaceOverwrite({createIfNeeded: true});
+      if (!isCurrent()) return;
+      if (!saved || saved.error) {
+        this.setStatus('Could not save the workspace. Try switching modes again.');
+        return;
+      }
+      if (this.currentJobId || this.isRecordingPrompt || this.isKeyboardPromptCaptureActive ||
+          this.userFlowAwaitingPromptConfirmation || this.userFlowPromptCapturePromise) {
+        this.setStatus('Finish the current prompt or job before switching modes.');
+        return;
+      }
+      this.userFlowMode = mode;
+      this.hideUserFlowCapturePreview();
+      if (mode === 'segment') {
+        this.applySegmentModeDefaults({preserveActive: true});
+        this.setStatus('Segment mode. Choose what to keep on each asset.');
+      } else {
+        this.restorePersistentAssetTransforms();
+        this.applyComposeModeDefaults({preserveActive: true});
+        this.setStatus('Compose mode. Arrange your assets, then choose Compose Workspace.');
+      }
+      this.updateUserFlowUi();
+    } catch (error) {
+      if (isCurrent()) this.setStatus('Could not save the workspace. Try switching modes again.');
+      console.error('Workspace mode switch failed.', error);
+    } finally {
+      if (this.workspaceModeTransition === transition) {
+        this.workspaceModeTransition = null;
+        this.updateWorkspaceModeNavigation();
+      }
+    }
   }
 
   async composeUserFlowWorkspace() {
@@ -5066,6 +5248,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   restoreUiAfterXrSessionChange(statusText = null) {
+    this.assetToolbox?.interactingSources.clear();
+    this.toolboxPlacement.update(this.activeAssetId, null);
     this.assetChooser?.close();
     this.transformGizmoController?.stopInteraction();
     this.cancelTwoHandScale();
@@ -5262,11 +5446,15 @@ export class Sam3dWorkspaceScene extends xb.Script {
       controller.userData?.connected !== false && input?.controllersEnabled !== false && (!input?.controllers ||
         input.controllers.includes(controller) || controller === input.mouseController ||
         controller === input.gazeController);
+    for (const controller of this.assetToolbox?.interactingSources || []) {
+      if (!isSourceAvailable(controller)) this.assetToolbox.interactingSources.delete(controller);
+    }
     for (const [controller, pending] of this.paintSelectionCandidates) {
       if (!isSourceAvailable(controller) || controller.inputSource !== pending.inputSource ||
           (pending.nearField && !this.getNearFieldPoint(controller))) this.cancelPaintSelection(controller);
     }
     this.updateTransformGizmoUiSuppression();
+    this.updateToolboxPlacement(frame, _time);
     this.assetInteractionController?.updatePendingSelections((controller, pending) =>
       isSourceAvailable(controller) && (!pending.nearField || !!this.getNearFieldPoint(controller))
     );
@@ -5287,8 +5475,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   dispose() {
+    this.workspaceModeTransition = null;
     this.stopRayPresentation?.();
     this.assetChooser?.close();
+    this.assetToolbox?.dispose();
+    this.toolboxPlacement.assets.clear();
     if (this.devUiSwitchEnabled || this.keyboardPromptInputEnabled) {
       window.removeEventListener('keydown', this.devUiToggleKeyHandler);
     }

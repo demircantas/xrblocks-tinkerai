@@ -78,6 +78,16 @@ export class TransformGizmoController {
 
     this.buildHandles();
     this.setVisibleHandleNames(visibleHandleNames);
+    this.occlusionBounds = new THREE.Box3().makeEmpty();
+    for (const handle of this.handles) {
+      if (!handle.visible || !handle.geometry) continue;
+      if (!handle.geometry.boundingBox) handle.geometry.computeBoundingBox();
+      if (!handle.geometry.boundingBox) continue;
+      handle.updateMatrix();
+      this.occlusionBounds.union(
+        handle.geometry.boundingBox.clone().applyMatrix4(handle.matrix)
+      );
+    }
   }
 
   dispose() {

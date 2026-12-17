@@ -5,7 +5,7 @@ import {core} from 'xrblocks';
 
 const inputControllers = vi.hoisted(() => [] as THREE.Group[]);
 
-vi.mock('xrblocks', () => ({
+vi.mock('xrblocks', async () => ({
   core: {
     camera: new THREE.PerspectiveCamera(),
     input: {controllers: inputControllers},
@@ -18,13 +18,13 @@ vi.mock('xrblocks', () => ({
       },
     },
   },
-  user: {controllers: []},
+  user: {controllers: [], height: 1.6},
   Script: THREE.Group,
-  UIText: THREE.Group,
-  UIButton: THREE.Group,
+  UIText: (await import('../../ui/components/UIText.js')).UIText,
+  UIButton: (await import('../../ui/components/UIButton.js')).UIButton,
   UIImage: THREE.Group,
-  UIPanel: THREE.Group,
-  UICard: THREE.Group,
+  UIPanel: (await import('../../ui/components/UIPanel.js')).UIPanel,
+  UICard: (await import('../../ui/components/UICard.js')).UICard,
   ModelViewer: class extends THREE.Group {
     options: unknown;
     constructor(options: unknown) {
@@ -43,11 +43,13 @@ vi.mock('xrblocks', () => ({
 vi.mock('xrblocks/addons/virtualkeyboard/Keyboard.js', () => ({Keyboard: THREE.Group}));
 
 import {HitRegistry} from '../../interaction/HitRegistry.js';
+import {UICard} from '../../ui/components/UICard.js';
 import {Reticle} from '../../interaction/reticle/Reticle.js';
 import {ControllerRayVisual} from '../../input/components/ControllerRayVisual.js';
 import {Sam3dWorkspaceScene} from '../../../samples/sam3d_workspace/Sam3dWorkspaceScene.js';
 import {WorkspaceAssetInteractionController} from '../../../samples/sam3d_workspace/WorkspaceAssetInteractionController.js';
 import {WorkspaceAssetChooser} from '../../../samples/sam3d_workspace/WorkspaceAssetChooser.js';
+import {WorkspaceAssetToolbox} from '../../../samples/sam3d_workspace/WorkspaceAssetToolbox.js';
 import {findNearFieldAsset} from '../../../samples/sam3d_workspace/WorkspaceNearField.js';
 import {TransformGizmoController} from '../../../samples/sam3d_workspace/TransformGizmoController.js';
 import {
@@ -77,6 +79,14 @@ function makeController(z = 0) {
   controller.position.z = z;
   controller.updateMatrixWorld(true);
   return controller;
+}
+
+function addModeNavigation(scene: Sam3dWorkspaceScene) {
+  const panel = scene.userFlowPanel = new UICard({size: {width: 0.6, height: 1.02}});
+  panel.userData.isWorkspaceUiRoot = true;
+  scene.add(panel);
+  scene.createWorkspaceModeNavigation();
+  return panel;
 }
 
 function makeScaleSource(x: number, y = 0, z = 0) {
@@ -184,6 +194,244 @@ describe('SAM3D workspace gesture routing', () => {
     expect(visual.visible).toBe(false);
   });
 
+  it('marks the current mode and disables editing tabs in an empty workspace', () => {
+    const scene = new Sam3dWorkspaceScene();
+    const panel = addModeNavigation(scene);
+    const card = scene.workspaceModeCard;
+    const buttons = scene.workspaceModeButtons;
+    expect(buttons.get('generate').ariaLabel).toBe('Generate, current mode');
+    expect(buttons.get('segment').disabled).toBe(true);
+    expect(buttons.get('compose').disabled).toBe(true);
+    expect(scene.isUiTargetObject(buttons.get('generate'))).toBe(true);
+    expect(card.parent).toBe(panel);
+
+    scene.workspaceState.assets.push({assetId: 'mug'});
+    scene.userFlowMode = 'segment';
+    scene.updateWorkspaceModeNavigation();
+    expect(buttons.get('segment').ariaLabel).toBe('Segment, current mode');
+    expect(buttons.get('compose').disabled).toBe(false);
+
+    scene.createAssetInteractionController();
+    scene.assetChooser.open(['mug', 'other'], new Map(),
+      new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, 0, -1)));
+    scene.updateWorkspaceModeNavigation();
+    expect(panel.xb.pointerEvents).toBe('none');
+    scene.assetChooser.close();
+    expect(panel.xb.pointerEvents).toBe('auto');
+
+    scene.gizmoUiSuppressionActive = true;
+    scene.updateWorkspaceModeNavigation();
+    expect(card.xb.pointerEvents).toBe('none');
+    scene.gizmoUiSuppressionActive = false;
+    scene.debugUiEnabled = true;
+    scene.updateWorkspaceModeNavigation();
+    expect(card.visible).toBe(false);
+    expect(card.xb.interactionEnabled).toBe(false);
+  });
+
+  it('shows contextual actions for the committed asset and protects stale presses', () => {
+    const {scene, left} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    scene.assetToolbox = new WorkspaceAssetToolbox((action, assetId) =>
+      scene.handleAssetToolboxAction(action, assetId)
+    );
+    scene.assetToolboxCard = scene.assetToolbox.card;
+    scene.add(scene.assetToolboxCard);
+    const toolbox = scene.assetToolbox;
+    const press = (action: string) => {
+      const button = toolbox.buttons.get(action);
+      button.onObjectSelectStart({stopPropagation() {}, stopGlobalPropagation() {}});
+      return () => button.onClick();
+    };
+    scene.userFlowMode = 'segment';
+    scene.updateAssetToolbox();
+    expect(toolbox.title.text).toBe('Asset 1 / 2');
+    expect(toolbox.buttons.get('paint').style.display).toBe('flex');
+    expect(toolbox.buttons.get('duplicate').style.display).toBe('none');
+
+    const release = press('paint');
+    scene.setActiveAsset('other');
+    scene.updateAssetToolbox();
+    release();
+    expect(scene.isSelectionMode).toBe(false);
+    expect(toolbox.title.text).toBe('Asset 2 / 2');
+    expect(toolbox.buttons.get('paintMode').style.display).toBe('none');
+    press('paint')();
+    expect(scene.isSelectionMode).toBe(true);
+    expect(toolbox.buttons.get('paintMode').style.display).toBe('flex');
+    press('paintMode')();
+    expect(scene.selectionController.getPaintMode()).toBe('keep');
+    expect(toolbox.buttons.get('paintMode').label).toBe('Keep');
+    expect(toolbox.buttons.get('paintMode').style.backgroundColor).toBe('#16a34a');
+    press('paintMode')();
+    expect(scene.selectionController.getPaintMode()).toBe('discard');
+    expect(toolbox.buttons.get('paintMode').label).toBe('Drop');
+    expect(toolbox.buttons.get('paintMode').style.backgroundColor).toBe('#dc2626');
+
+    const remove = vi.spyOn(scene, 'deleteActiveAssetFromWorkspace').mockImplementation(() => {});
+    expect(toolbox.buttons.has('more')).toBe(false);
+    expect(toolbox.buttons.get('preview').style.display).toBe('flex');
+    expect(toolbox.buttons.get('hand').style.display).toBe('flex');
+    expect(toolbox.buttons.get('delete').style.display).toBe('flex');
+    press('delete')();
+    expect(toolbox.title.text).toBe('Delete Asset 2 / 2?');
+    expect(remove).not.toHaveBeenCalled();
+    press('cancel')();
+    press('delete')();
+    press('confirmDelete')();
+    expect(remove).toHaveBeenCalledOnce();
+
+    scene.assetInteractionController.updateHover(left, {blocked: true});
+    scene.updateAssetToolbox();
+    expect(toolbox.assetId).toBe('other');
+
+    const chooser = scene.assetChooser;
+    expect(chooser.open(['mug', 'other'], scene.assetInteractionController.assets,
+      new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, 0, -1)))).toBe(true);
+    scene.updateAssetToolbox();
+    expect(toolbox.card.xb.pointerEvents).toBe('none');
+    press('delete')();
+    expect(toolbox.confirmingDelete).toBe(false);
+    chooser.close();
+    scene.updateAssetToolbox();
+    expect(toolbox.card.xb.pointerEvents).toBe('auto');
+
+    scene.gizmoUiSuppressionActive = true;
+    scene.updateAssetToolbox();
+    expect(toolbox.card.xb.pointerEvents).toBe('none');
+    expect(toolbox.card.xb.interactionEnabled).toBe(false);
+    press('delete')();
+    expect(toolbox.confirmingDelete).toBe(false);
+    scene.gizmoUiSuppressionActive = false;
+    scene.activeAssetId = null;
+    scene.updateAssetToolbox();
+    expect(toolbox.card.visible).toBe(false);
+    toolbox.dispose();
+  });
+
+  it('places new assets in front of the viewer and arranges later assets to the right', () => {
+    const {scene} = makeInteractionScene();
+    const camera = core.camera;
+    const position = camera.position.clone();
+    const quaternion = camera.quaternion.clone();
+    try {
+      camera.position.set(2, 1.6, 3);
+      camera.rotation.set(0, 0, 0);
+      camera.updateMatrixWorld(true);
+      const first = scene.getDefaultPlacementForIndex(0);
+      const second = scene.getDefaultPlacementForIndex(1);
+      expect(first.x).toBeCloseTo(2);
+      expect(first.y).toBeCloseTo(0.78);
+      expect(first.z).toBeCloseTo(1.9);
+      expect(second.x).toBeCloseTo(first.x + 0.32);
+      expect(second.z).toBeCloseTo(first.z);
+
+      camera.rotation.y = Math.PI / 2;
+      camera.updateMatrixWorld(true);
+      const turned = scene.getDefaultPlacementForIndex(0);
+      expect(turned.x).toBeCloseTo(0.9);
+      expect(turned.z).toBeCloseTo(3);
+    } finally {
+      camera.position.copy(position);
+      camera.quaternion.copy(quaternion);
+      camera.updateMatrixWorld(true);
+    }
+  });
+
+  it('positions the toolbox in world space and holds it during a UI press', () => {
+    const {scene, asset, left} = makeInteractionScene();
+    scene.assetToolbox = new WorkspaceAssetToolbox(() => {});
+    scene.assetToolboxCard = scene.assetToolbox.card;
+    scene.add(scene.assetToolboxCard);
+    scene.transformGizmoController.setEnabled(false);
+    scene.toolboxPlacement.refreshAsset('mug', asset.root, asset.content);
+    scene.updateAssetToolbox();
+    scene.updateToolboxPlacement();
+    expect(scene.assetToolboxCard.visible).toBe(true);
+    const initial = scene.assetToolboxCard.position.clone();
+    const button = scene.assetToolbox.buttons.get('delete');
+    const event = {source: {controller: left}, stopPropagation() {}, stopGlobalPropagation() {}};
+    button.onObjectSelectStart(event);
+    asset.root.position.x += 0.2;
+    scene.updateToolboxPlacement();
+    expect(scene.assetToolboxCard.position.equals(initial)).toBe(true);
+    button.onObjectSelectEnd(event);
+    scene.updateToolboxPlacement();
+    expect(scene.assetToolboxCard.position.equals(initial)).toBe(false);
+
+    button.onObjectSelectStart(event);
+    left.visible = false;
+    scene.update(16);
+    expect(scene.assetToolbox.interactingSources.has(left)).toBe(false);
+
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    scene.updateToolboxPlacement({getViewerPose: () => null});
+    expect(scene.assetToolboxCard.visible).toBe(false);
+    const viewer = new THREE.Matrix4().makeRotationY(Math.PI / 2);
+    const frame = {getViewerPose: () => ({transform: {matrix: viewer.elements}})};
+    scene.updateToolboxPlacement(frame);
+    expect(scene.assetToolboxCard.visible).toBe(false);
+    expect(scene.activeAssetId).toBe('mug');
+    viewer.identity();
+    scene.updateToolboxPlacement(frame);
+    expect(scene.assetToolboxCard.visible).toBe(true);
+
+    scene.assetToolbox.dispose();
+  });
+
+  it('switches directly between modes while preserving active selection, masks and chosen previews', async () => {
+    const {scene, asset} = makeInteractionScene();
+    vi.spyOn(scene, 'saveUserFlowWorkspaceOverwrite').mockResolvedValue({});
+    const mask = [{nodePath: '/Mesh_0', vertexIndices: [0, 1, 2]}];
+    scene.getAssetRecord('other').selections = mask;
+    scene.getAssetRecord('other').viewMode = 'full';
+    asset.root.position.x = 0.5;
+    const pose = scene.buildWorkspaceSnapshot().assets[0].transformMatrix;
+    scene.setActiveAsset('other');
+
+    await scene.switchWorkspaceMode('compose');
+    expect(scene.userFlowMode).toBe('compose');
+    await scene.switchWorkspaceMode('segment');
+    expect(scene.userFlowMode).toBe('segment');
+    expect(scene.getAssetRecord('mug').viewMode).toBe('kept-only');
+    scene.setAssetViewMode('mug', 'full');
+    await scene.switchWorkspaceMode('generate');
+    expect(scene.userFlowMode).toBe('generate');
+    await scene.switchWorkspaceMode('segment');
+
+    expect(scene.activeAssetId).toBe('other');
+    expect(scene.getAssetRecord('other').selections).toEqual(mask);
+    expect(scene.getAssetRecord('other').viewMode).toBe('full');
+    expect(scene.getAssetRecord('mug').viewMode).toBe('full');
+    expect(scene.buildWorkspaceSnapshot().assets[0].transformMatrix).toEqual(pose);
+  });
+
+  it('keeps the previous mode until save completes and handles a failed save or stale workspace', async () => {
+    const {scene} = makeInteractionScene();
+    addModeNavigation(scene);
+    let finishSave!: (value: object) => void;
+    const save = vi.spyOn(scene, 'saveUserFlowWorkspaceOverwrite').mockImplementation(
+      () => new Promise((resolve) => { finishSave = resolve; })
+    );
+    const transition = scene.switchWorkspaceMode('segment');
+    await scene.switchWorkspaceMode('compose');
+    expect(save).toHaveBeenCalledOnce();
+    expect(scene.workspaceModeButtons.get('segment').disabled).toBe(true);
+    expect(scene.userFlowMode).toBe('generate');
+    finishSave({error: 'Save failed'});
+    await transition;
+    expect(scene.userFlowMode).toBe('generate');
+    expect(scene.workspaceModeButtons.get('segment').disabled).toBe(false);
+
+    const staleTransition = scene.switchWorkspaceMode('compose');
+    scene.workspaceState = scene.createEmptyWorkspaceState();
+    finishSave({});
+    await staleTransition;
+    expect(scene.userFlowMode).toBe('generate');
+    expect(scene.workspaceModeButtons.get('compose').disabled).toBe(true);
+  });
+
   it('shows the UI reticle at the current hit and clears it on misses or tracking loss', () => {
     const {scene, left} = makeInteractionScene();
     const reticle = new Reticle();
@@ -247,10 +495,11 @@ describe('SAM3D workspace gesture routing', () => {
 
   it('places the interface from the first valid headset pose and anchors it there', () => {
     const {scene} = makeInteractionScene();
-    const panel = scene.userFlowPanel = new THREE.Group();
-    scene.add(panel);
+    const panel = addModeNavigation(scene);
     panel.position.set(0, 1.6, -0.82);
     scene.captureInitialUiTransform('userFlowPanel', panel);
+    const navigation = scene.workspaceModeCard;
+    expect(navigation.parent).toBe(panel);
     vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
     const pose = new THREE.Matrix4().makeRotationY(-Math.PI / 2).setPosition(2, 1.8, 3);
     const getViewerPose = vi.fn().mockReturnValue(null);
@@ -265,12 +514,14 @@ describe('SAM3D workspace gesture routing', () => {
     scene.update(0, frame);
     expect(panel.position.distanceTo(new THREE.Vector3(2.82, 1.8, 3))).toBeCloseTo(0, 8);
     expect(new THREE.Vector3(0, 0, 1).applyQuaternion(panel.quaternion).x).toBeCloseTo(-1);
+    expect(navigation.getWorldPosition(new THREE.Vector3()).distanceTo(panel.position)).toBeCloseTo(0, 8);
 
     pose.identity().setPosition(-2, 1.5, 1);
     scene.update(0, frame);
     expect(panel.position.distanceTo(new THREE.Vector3(2.82, 1.8, 3))).toBeCloseTo(0, 8);
 
     scene.onXRSessionEnded();
+    expect(navigation.getWorldPosition(new THREE.Vector3()).toArray()).toEqual(panel.position.toArray());
     expect(panel.position.toArray()).toEqual([0, 1.6, -0.82]);
     scene.update(0, frame);
     expect(panel.position.toArray()).toEqual([0, 1.6, -0.82]);
@@ -789,7 +1040,7 @@ describe('SAM3D workspace gesture routing', () => {
 
       scene.userFlowMode = 'segment';
       scene.setActiveAsset('other');
-      await scene.enterComposeMode();
+      await scene.switchWorkspaceMode('compose');
       expect(scene.activeAssetId).toBe('other');
       expect(scene.userFlowMode).toBe('compose');
 
