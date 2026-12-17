@@ -1,10 +1,14 @@
 import * as THREE from 'three';
-import {updatePose} from './WorkspaceMeshPose.js';
-import {attributeVersion, displayedRanges, getChunks, visitChunks} from './WorkspaceTriangleRanges.js';
+import {
+  attributeVersion,
+  displayedRanges,
+  hasHelperAncestor,
+  isEffectivelyVisible,
+  queryPosition,
+  getTree,
+} from './WorkspaceTriangleRanges.js';
 
 const boundsCache = new WeakMap();
-const posedPositions = new WeakMap();
-const vertex = new THREE.Vector3();
 
 /** Finds angularly close displayed surfaces after the central ray has missed. */
 export function findConeAssets(
@@ -64,12 +68,14 @@ export function findConeAssets(
   }
 
   for (const {assetId, content} of assets.values()) {
-    if (!effectivelyVisible(content)) continue;
+    if (!isEffectivelyVisible(content)) continue;
     if (!matricesCurrent) content.updateWorldMatrix(true, true);
     const limit = angle + (assetId === previousId ? exit : 0);
     let best = null;
     let bestSlope = Math.tan(limit) ** 2;
     let bestDistanceSquared = Infinity;
+    let bestOffset = -1;
+    let offset = 0;
 
     // The angular optimum on a triangle outside the central ray lies on an
     // edge. Test its endpoints and the stationary point of the angle along it.
@@ -83,9 +89,12 @@ export function findConeAssets(
       const slope = Math.max(0, distanceSquared - depthSquared) / depthSquared;
       if (
         slope > bestSlope ||
-        (slope === bestSlope && distanceSquared >= bestDistanceSquared)
+        (slope === bestSlope &&
+          (distanceSquared > bestDistanceSquared ||
+            (distanceSquared === bestDistanceSquared && offset >= bestOffset)))
       )
         return;
+      bestOffset = offset;
       bestSlope = slope;
       bestDistanceSquared = distanceSquared;
       if (!best) best = {assetId, point: new THREE.Vector3(), conic: true};
@@ -123,20 +132,15 @@ export function findConeAssets(
         !mesh.geometry?.attributes.position ||
         !mesh.material ||
         !mesh.layers.isEnabled(0) ||
-        helperAncestor(mesh, content)
+        hasHelperAncestor(mesh, content.parent)
       )
         return;
       const geometry = mesh.geometry;
       const ranges = displayedRanges(geometry, mesh.material);
       if (!ranges.length) return;
-      const dynamic =
-        mesh.isSkinnedMesh || !!mesh.morphTargetInfluences?.length;
-      const position = dynamic
-        ? getPosedPosition(mesh)
-        : geometry.attributes.position;
+      const position = queryPosition(mesh);
       const index = geometry.index;
-      const alignedRanges = ranges.every(({start}) => start % 3 === 0);
-      const tree = !dynamic && geometry.boundsTree;
+      const tree = getTree(mesh, position);
       for (
         let instance = 0;
         instance < (mesh.isInstancedMesh ? mesh.count : 1);
@@ -149,28 +153,27 @@ export function findConeAssets(
         }
         bounds.copy(localBounds(geometry, position)).applyMatrix4(world);
         if (!intersectsCone(bounds, best?.angle ?? limit)) continue;
-        if (tree?.shapecast && alignedRanges) {
-          tree.shapecast({
-            intersectsBounds: (box) =>
-              intersectsCone(
-                bounds.copy(box).applyMatrix4(world),
-                best?.angle ?? limit
-              ),
-            intersectsTriangle: (tri, index) => {
-              const offset = index * 3;
-              if (
-                ranges.some(
-                  ({start, end}) => offset >= start && offset + 2 < end
-                )
-              )
-                testTriangle(tri);
-              return false;
-            },
-          });
-          continue;
-        }
-        function testIndices(start, end) {
+        for (const {start, end} of ranges) {
+          // Earlier groups and instances win ties. Within a group use the
+          // original triangle offset, independent of spatial traversal order.
+          bestOffset = -1;
+          if (tree && start % 3 === 0) {
+            tree.shapecast({
+              intersectsBounds: (box) =>
+                intersectsCone(
+                  bounds.copy(box).applyMatrix4(world),
+                  best?.angle ?? limit
+                ),
+              intersectsTriangle: (tri, index) => {
+                offset = index * 3;
+                if (offset >= start && offset + 2 < end) testTriangle(tri);
+                return false;
+              },
+            });
+            continue;
+          }
           for (let i = start; i + 2 < end; i += 3) {
+            offset = i;
             triangle.a.fromBufferAttribute(position, index ? index.getX(i) : i);
             triangle.b.fromBufferAttribute(
               position,
@@ -182,13 +185,6 @@ export function findConeAssets(
             );
             testTriangle(triangle);
           }
-        }
-        const intersects = (box) =>
-          intersectsCone(bounds.copy(box).applyMatrix4(world), best?.angle ?? limit);
-        const chunks = alignedRanges ? getChunks(position, index) : null;
-        for (const {start, end} of ranges) {
-          if (chunks) visitChunks(chunks, start, end, intersects, testIndices);
-          else testIndices(start, end);
         }
       }
     });
@@ -229,55 +225,4 @@ function localBounds(geometry, position) {
     box,
   });
   return box;
-}
-
-function getPosedPosition(mesh) {
-  const geometry = mesh.geometry;
-  const source = geometry.attributes.position;
-  const version = attributeVersion(source);
-  let cached = posedPositions.get(mesh);
-  if (
-    !cached ||
-    cached.geometry !== geometry ||
-    cached.sourceAttribute !== source
-  ) {
-    cached = {
-      source: mesh,
-      sourceAttribute: source,
-      geometry,
-      position: new THREE.BufferAttribute(
-        new Float32Array(source.count * 3),
-        3
-      ),
-    };
-    posedPositions.set(mesh, cached);
-  }
-  const poseChanged = updatePose(cached);
-  if (poseChanged || cached.version !== version) {
-    for (let i = 0; i < source.count; i++) {
-      mesh.getVertexPosition(i, vertex);
-      cached.position.setXYZ(i, vertex.x, vertex.y, vertex.z);
-    }
-    cached.position.needsUpdate = true;
-    cached.version = version;
-  }
-  return cached.position;
-}
-
-function effectivelyVisible(object) {
-  for (let current = object; current; current = current.parent)
-    if (!current.visible) return false;
-  return true;
-}
-
-function helperAncestor(object, root) {
-  for (let current = object; current; current = current.parent) {
-    if (
-      current.userData?.isModelViewerHelper ||
-      current.userData?.isWorkspaceAssetSelectionVisual
-    )
-      return true;
-    if (current === root) break;
-  }
-  return false;
 }

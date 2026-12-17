@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import {CHUNK_INDICES, displayedRanges, getChunks, visitChunks} from './WorkspaceTriangleRanges.js';
+import {displayedRanges, getTree, hasHelperAncestor, isEffectivelyVisible, visitTriangles} from './WorkspaceTriangleRanges.js';
 
 /** Finds the closest displayed surface within a world-space hand tolerance. */
 export function findNearFieldAsset(assets, point, tolerance, previousId, exitPadding = 0, matricesCurrent = false) {
@@ -15,31 +15,30 @@ export function findNearFieldAsset(assets, point, tolerance, previousId, exitPad
   for (const {assetId, content} of assets.values()) {
     const limit = tolerance + (assetId === previousId ? exitPadding : 0);
     if (!matricesCurrent) content.updateWorldMatrix(true, true);
-    if (!isVisible(content)) continue;
+    if (!isEffectivelyVisible(content)) continue;
     content.traverseVisible((mesh) => {
       if (!mesh.isMesh || !mesh.geometry?.attributes.position ||
-          !mesh.material || isHelper(mesh, content)) return;
-      if (mesh.isSkinnedMesh) mesh.updateMatrixWorld(true);
+          !mesh.material || hasHelperAncestor(mesh, content.parent)) return;
+      const geometry = mesh.geometry;
+      const index = geometry.index;
+      const ranges = displayedRanges(geometry, mesh.material);
+      if (!ranges.length) return;
+      const prototype = mesh.isSkinnedMesh ? THREE.SkinnedMesh.prototype : THREE.Mesh.prototype;
+      const tree = mesh.getVertexPosition === prototype.getVertexPosition ? getTree(mesh) : null;
+      // The posed BVH already refreshed the skinned mesh's bind matrix.
+      if (mesh.isSkinnedMesh && !tree) mesh.updateMatrixWorld(true);
       for (let instance = 0; instance < (mesh.isInstancedMesh ? mesh.count : 1); instance++) {
         matrix.copy(mesh.matrixWorld);
         if (mesh.isInstancedMesh) {
           mesh.getMatrixAt(instance, instanceMatrix);
           matrix.multiply(instanceMatrix);
         }
-        const geometry = mesh.geometry;
         // Animated bounds can differ from the bind pose.
         if (!mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.length) {
           if (!geometry.boundingBox) geometry.computeBoundingBox();
           bounds.copy(geometry.boundingBox).applyMatrix4(matrix).expandByScalar(Math.min(limit, distance));
           if (!bounds.containsPoint(point)) continue;
         }
-        const index = geometry.index;
-        const count = index?.count ?? geometry.attributes.position.count;
-        const ranges = displayedRanges(geometry, mesh.material);
-        const staticMesh = !mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.length &&
-          mesh.getVertexPosition === THREE.Mesh.prototype.getVertexPosition;
-        const chunks = staticMesh && count > CHUNK_INDICES && ranges.length
-          ? getChunks(geometry.attributes.position, index) : null;
         // Test world bounds so nonuniform scales preserve the hand tolerance.
         const intersects = (box) => bounds.copy(box).applyMatrix4(matrix)
           .expandByScalar(Math.min(limit, distance)).containsPoint(point);
@@ -59,25 +58,9 @@ export function findNearFieldAsset(assets, point, tolerance, previousId, exitPad
             best.point.copy(closest);
           }
         }
-        for (const {start, end} of ranges) {
-          if (chunks && start % 3 === 0) visitChunks(chunks, start, end, intersects, testIndices);
-          else testIndices(start, end);
-        }
+        visitTriangles(tree, ranges, intersects, testIndices);
       }
     });
   }
   return best;
-}
-
-function isVisible(object) {
-  for (let current = object; current; current = current.parent) if (!current.visible) return false;
-  return true;
-}
-
-function isHelper(object, root) {
-  for (let current = object; current; current = current.parent) {
-    if (current.userData?.isModelViewerHelper || current.userData?.isWorkspaceAssetSelectionVisual) return true;
-    if (current === root) break;
-  }
-  return false;
 }
