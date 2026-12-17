@@ -197,11 +197,7 @@ export class WorkspaceAssetToolbox {
       this.state?.paintMode === 'keep' ? 'Keep' : 'Drop'
     );
     this.setLabel('duplicate', 'Duplicate');
-    const radius = this.state?.brushRadius;
-    this.setLabel(
-      'brushDown',
-      radius ? `Brush − ${radius.toFixed(2)}` : 'Brush −'
-    );
+    this.setLabel('brushDown', 'Brush −');
     this.setLabel('brushUp', 'Brush +');
     this.setLabel(
       'preview',

@@ -151,6 +151,7 @@ export class WorkspaceAssetInteractionController {
   updateHover(controller, {blocked = false, nearPoint = null, allowConic = true} = {}) {
     if (!controller) return null;
     const previous = this.hoveredByController.get(controller) || null;
+    const previousChoices = this.hoverHitsByController.get(controller)?.choices || [];
     if (!blocked && previous && this.selectionCandidates.get(controller)?.assetId === previous) {
       return previous;
     }
@@ -163,7 +164,9 @@ export class WorkspaceAssetInteractionController {
     else this.hoveredByController.delete(controller);
     if (hit) this.hoverHitsByController.set(controller, hit);
     else this.hoverHitsByController.delete(controller);
-    if (previous !== assetId) this.refreshVisuals();
+    const choicesChanged = previousChoices.length !== (hit?.choices?.length || 0) ||
+      previousChoices.some((choice, index) => choice.assetId !== hit?.choices?.[index]?.assetId);
+    if (previous !== assetId || choicesChanged) this.refreshVisuals();
     return assetId;
   }
 
@@ -204,6 +207,14 @@ export class WorkspaceAssetInteractionController {
   refreshVisuals() {
     if (!this.outline) return;
     const hoveredIds = new Set(this.hoveredByController.values());
+    for (const hit of this.hoverHitsByController.values()) {
+      for (const choice of hit.choices || []) hoveredIds.add(choice.assetId);
+    }
+    if (this.sceneRoot.assetChooser?.group) {
+      for (const target of this.sceneRoot.assetChooser.targets) {
+        if (target.userData.choice) hoveredIds.add(target.userData.choice);
+      }
+    }
     for (const entry of this.assets.values()) {
       const style = entry.assetId === this.paintingAssetId ? 'painting'
         : entry.assetId === this.selectedAssetId ? 'selected'

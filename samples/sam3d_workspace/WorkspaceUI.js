@@ -88,7 +88,10 @@ export class WorkspaceImage extends xb.UIImage {
     super({
       src: options.src || EMPTY_IMAGE,
       ariaLabel: options.ariaLabel || 'Workspace preview',
-      style: {width: '100%', height: '100%', objectFit: 'contain', flexGrow: 1},
+      style: {
+        width: '100%', height: '100%', objectFit: 'contain', flexGrow: 1,
+        alignSelf: 'center',
+      },
     });
   }
 

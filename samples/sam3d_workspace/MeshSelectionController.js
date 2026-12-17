@@ -228,6 +228,7 @@ export class MeshSelectionController {
       this.ensureSculptMesh();
     } else {
       this.cancelStroke();
+      this.hideIdlePreviewSpheres();
     }
     this.applyModelInteractionPolicy();
   }
