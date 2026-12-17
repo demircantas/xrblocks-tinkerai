@@ -18,14 +18,12 @@ const DOUBLE_SIDED = {isMaterial: true, side: THREE.DoubleSide};
  */
 export class WorkspaceAssetInteractionController {
   constructor({sceneRoot, onSelect = () => {}, clickDurationMs = DEFAULT_SELECTION_CLICK_MS,
-    outlinesEnabled = true, outlineOptions, selectionMode = 'nearest', onChoose = () => {},
-    nearFieldEnabled = false, nearFieldTolerance = 0.035, nearFieldExitPadding = 0.01,
+    outlinesEnabled = true, outlineOptions, onChoose = () => {},
+    nearFieldTolerance = 0.035, nearFieldExitPadding = 0.01,
     coneHalfAngleDegrees = DEFAULT_CONE_HALF_ANGLE_DEGREES} = {}) {
     this.sceneRoot = sceneRoot;
     this.onSelect = onSelect;
     this.onChoose = onChoose;
-    this.selectionMode = selectionMode;
-    this.nearFieldEnabled = nearFieldEnabled || selectionMode === 'near';
     this.nearFieldTolerance = nearFieldTolerance;
     this.nearFieldExitPadding = nearFieldExitPadding;
     this.coneHalfAngleDegrees = coneHalfAngleDegrees;
@@ -74,10 +72,6 @@ export class WorkspaceAssetInteractionController {
     this.refreshVisuals();
   }
 
-  pick(ray) {
-    return this.pickHit(ray)?.assetId || null;
-  }
-
   rayFromController(controller) {
     if (!controller) return null;
     controller.getWorldPosition(this._origin);
@@ -122,7 +116,6 @@ export class WorkspaceAssetInteractionController {
         return null;
       }
     }
-    if (this.selectionMode === 'cycle' && pending.assetId === this.selectedAssetId) return null;
     return this.select(pending.assetId) ? pending.assetId : null;
   }
 
@@ -250,51 +243,24 @@ export class WorkspaceAssetInteractionController {
     this.outline?.dispose();
   }
 
-  pickHit(ray) {
-    if (!ray || !this.assets.size) return null;
-    this.raycaster.ray.copy(ray);
-    let nearest = null;
-    const hits = [];
-    for (const {assetId, content} of this.assets.values()) {
-      if (!isEffectivelyVisible(content)) continue;
-      content.updateWorldMatrix(true, true);
-      hits.length = 0;
-      intersectVisibleAsset(content, this.raycaster, hits);
-      for (const hit of hits) {
-        const material = hit.object.material;
-        const surface = Array.isArray(material) ? material[hit.face?.materialIndex] : material;
-        if (surface?.visible === false) continue;
-        if (nearest && hit.distance >= nearest.distance) continue;
-        nearest = {assetId, distance: hit.distance, point: hit.point};
-      }
-    }
-    return nearest;
-  }
-
   getSelectionHit(ray, {nearPoint = null, previousNear = null, previousId = null, allowConic = true} = {}) {
-    const resolvesStacks = this.selectionMode === 'cycle' || this.selectionMode === 'chooser';
-    const candidates = resolvesStacks ? this.collectSelectionHits(ray) : null;
+    const candidates = this.collectSelectionHits(ray);
     // Exact depth stacks retain their existing priority during near contact.
     const exactStack = candidates?.length > 1;
     if (!exactStack) {
-      const nearHit = this.nearFieldEnabled && findNearFieldAsset(
+      const nearHit = findNearFieldAsset(
         this.assets, nearPoint, this.nearFieldTolerance, previousNear, this.nearFieldExitPadding,
-        resolvesStacks && !!ray);
+        !!ray);
       if (nearHit) return nearHit;
     }
     if (candidates) {
       const stack = !candidates.length && allowConic ? this.conicSelectionHits(ray, previousId) : candidates;
       if (stack.length > 1) {
-        if (this.selectionMode === 'chooser') return {...stack[0], choices: stack};
-        const selectedIndex = stack.findIndex(({assetId}) => assetId === this.selectedAssetId);
-        return stack[(selectedIndex + 1) % stack.length];
+        return {...stack[0], choices: stack};
       }
       return stack[0] || null;
     }
-    const exact = this.pickHit(ray);
-    if (exact || !allowConic) return exact;
-    const cone = this.coneHits(ray, previousId);
-    return preferredConeHit(cone, previousId);
+    return null;
   }
 
   collectSelectionHits(ray) {
@@ -334,8 +300,8 @@ export class WorkspaceAssetInteractionController {
   conicSelectionHits(ray, previousId = null) {
     const cone = this.coneHits(ray, previousId);
     if (!cone.length) return [];
-    // Only angular peers of the best surface participate in depth cycling
-    // and the chooser. Unrelated objects elsewhere in the cone stay out.
+    // Only angular peers of the best surface participate in the chooser.
+    // Unrelated objects elsewhere in the cone stay out.
     const band = THREE.MathUtils.degToRad(CONE_CANDIDATE_BAND_DEGREES);
     const minDot = Math.cos(THREE.MathUtils.degToRad(CONE_CANDIDATE_DIRECTION_DEGREES));
     const bestDirection = preferredConeHit(cone, previousId).point.clone().sub(ray.origin).normalize();
@@ -363,17 +329,6 @@ function preferredConeHit(hits, previousId) {
 
 function compareDepth(a, b) {
   return a.distance - b.distance || (a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0);
-}
-
-function intersectVisibleAsset(object, raycaster, hits) {
-  // Three.js intersects invisible descendants unless the caller prunes them.
-  // Kept-only assets can still contain a hidden, full-resolution mesh.
-  if (!object.visible || object.userData?.isModelViewerHelper ||
-      object.userData?.isWorkspaceAssetSelectionVisual) return;
-  if (object.layers.test(raycaster.layers) &&
-      !raycastTree(object, object.material, raycaster, hits) &&
-      object.raycast(raycaster, hits) === false) return;
-  for (const child of object.children) intersectVisibleAsset(child, raycaster, hits);
 }
 
 // Limit Three's own raycast to contiguous candidate runs. The query mesh owns

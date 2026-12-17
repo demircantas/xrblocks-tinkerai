@@ -35,13 +35,9 @@ const ray = new THREE.Ray(
 describe('workspace indirect BVH', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it.each(['cycle', 'chooser', 'near', 'nearest'])(
-    'matches linear %s picking and depth ties',
-    (selectionMode) => {
+  it('matches linear chooser picking and depth ties', () => {
       const picker = new WorkspaceAssetInteractionController({
-        selectionMode,
         outlinesEnabled: false,
-        nearFieldEnabled: true,
       });
       const mesh = new THREE.Mesh(scrambledSphere());
       mesh.position.z = -2;
@@ -81,8 +77,7 @@ describe('workspace indirect BVH', () => {
       expect(ranges.getTree(mesh)).toBe(tree);
       expect(mesh.geometry.index!.array).toEqual(indices);
       picker.dispose();
-    }
-  );
+  });
 
   it('preserves segmentation indices across view changes, refits, disposal and reload', () => {
     const picker = new WorkspaceAssetInteractionController({
@@ -129,7 +124,6 @@ describe('workspace indirect BVH', () => {
     for (let i = 0; i < count; i++) weights.setX(i, 1);
     geometry.setAttribute('skinWeight', weights);
     const picker = new WorkspaceAssetInteractionController({
-      selectionMode: 'cycle',
       outlinesEnabled: false,
     });
     const meshes = ['a', 'b'].map((id) => {

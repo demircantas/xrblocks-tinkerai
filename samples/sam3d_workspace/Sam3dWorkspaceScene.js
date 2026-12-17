@@ -32,10 +32,8 @@ const DEFAULT_PROMPT = 'Generate this coffee mug';
 const OVERLAY_ON_CAMERA = xb.getUrlParamBool('overlayOnCamera', false);
 const DEBUG_UI = xb.getUrlParamBool('debugUi', false);
 const PAINT_DRAG_DISTANCE_SQUARED = 0.015 ** 2;
-// Workspace interaction defaults. Change the selection mode to compare the prototypes.
+// Workspace interaction defaults for the final chooser and near-field design.
 const WORKSPACE_INTERACTION_SETTINGS = {
-  selectionMode: 'chooser', // 'near', 'chooser', 'cycle', or 'nearest'
-  nearFieldEnabled: true, // Also enable near targeting with chooser or cycle.
   nearFieldTolerance: 0.035, // Meters from the index fingertip to the surface.
   nearFieldExitPadding: 0.01, // Extra meters before releasing an existing near hover.
   coneHalfAngleDegrees: DEFAULT_CONE_HALF_ANGLE_DEGREES, // Angular tolerance for asset selection.
@@ -87,8 +85,6 @@ const TRANSFORM_ROTATE_STEP = THREE.MathUtils.degToRad(15);
 const TRANSFORM_SCALE_MULTIPLIER = 1.1;
 const BRUSH_RADIUS_PRESETS = [0.01, 0.03, 0.05, 0.08, 0.1];
 const DEFAULT_IMPORTED_ASSET_SCALE = 0.3;
-// The translation ball is the default. A URL flag restores the full gizmo.
-const SHOW_FULL_TRANSFORM_GIZMO = xb.getUrlParamBool('showFullTransformGizmo', false);
 const WORKSPACE_PANEL_KEYS = [
   'mainPanel', 'selectionPanel', 'transformPanel', 'libraryPanel', 'userFlowPanel',
   'assetToolboxCard',
@@ -623,8 +619,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
     });
 
     const selectionRow = selectionGrid.addRow({weight: 0.22});
-    this.selectionModeButton = selectionRow.addCol({weight: 0.5}).addTextButton({
-      text: 'Select: OFF',
+    this.sculptModeButton = selectionRow.addCol({weight: 0.5}).addTextButton({
+      text: 'Sculpt: OFF',
       backgroundColor: '#374151',
       fontColor: '#ffffff',
       fontSizeDp: 16,
@@ -632,7 +628,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       width: 0.84,
       height: 0.62,
     });
-    this.selectionModeButton.onTriggered = () => this.toggleSelectionMode();
+    this.sculptModeButton.onTriggered = () => this.toggleSculptMode();
 
     this.paintModeButton = selectionRow.addCol({weight: 0.5}).addTextButton({
       text: 'Mode: Drop',
@@ -1331,7 +1327,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         this.findTransformGizmoSuppressionController()) return;
     switch (action) {
       case 'paint':
-        if (this.userFlowMode === 'segment') this.toggleSelectionMode();
+        if (this.userFlowMode === 'segment') this.toggleSculptMode();
         break;
       case 'paintMode':
         if (this.userFlowMode === 'segment' && this.isSelectionMode) this.togglePaintMode();
@@ -2472,7 +2468,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   getNearFieldPoint(controller) {
-    if (!this.assetInteractionController?.nearFieldEnabled || !controller?.inputSource?.hand) return null;
+    if (!controller?.inputSource?.hand) return null;
     const handedness = controller.inputSource.handedness;
     if (handedness !== 'left' && handedness !== 'right') return null;
     const hand = xb.user?.hands?.hands?.[handedness === 'left' ? 0 : 1];
@@ -2535,8 +2531,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.assetInteractionController = new WorkspaceAssetInteractionController({
       sceneRoot: this,
       clickDurationMs: WORKSPACE_INTERACTION_SETTINGS.clickDurationMs,
-      selectionMode: WORKSPACE_INTERACTION_SETTINGS.selectionMode,
-      nearFieldEnabled: WORKSPACE_INTERACTION_SETTINGS.nearFieldEnabled,
       nearFieldTolerance: WORKSPACE_INTERACTION_SETTINGS.nearFieldTolerance,
       nearFieldExitPadding: WORKSPACE_INTERACTION_SETTINGS.nearFieldExitPadding,
       coneHalfAngleDegrees: WORKSPACE_INTERACTION_SETTINGS.coneHalfAngleDegrees,
@@ -2570,7 +2564,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
   createTransformGizmoController() {
     this.transformGizmoController = new TransformGizmoController({
       sceneRoot: this,
-      visibleHandleNames: SHOW_FULL_TRANSFORM_GIZMO ? null : ['move'],
       onTransformChanged: (model) => {
         const assetId = model?.userData?.assetId;
         if (!assetId) return;
@@ -2802,7 +2795,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   updateSelectionUi() {
     this.updateAssetToolbox();
-    if (!this.selectionModeButton || !this.paintModeButton || !this.clearSelectionButton) {
+    if (!this.sculptModeButton || !this.paintModeButton || !this.clearSelectionButton) {
       return;
     }
 
@@ -2813,12 +2806,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
       : null;
     const viewMode = activeAssetRecord?.viewMode || 'full';
 
-    this.selectionModeButton.text = hasTarget
+    this.sculptModeButton.text = hasTarget
       ? this.isSelectionMode
-        ? 'Select: ON'
-        : 'Select: OFF'
-      : 'Select: N/A';
-    applyTextButtonBackgroundColor(this.selectionModeButton, hasTarget
+        ? 'Sculpt: ON'
+        : 'Sculpt: OFF'
+      : 'Sculpt: N/A';
+    applyTextButtonBackgroundColor(this.sculptModeButton, hasTarget
       ? this.isSelectionMode
         ? '#0f766e'
         : '#374151'
@@ -4135,9 +4128,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
         : 'Paint mode set to discard. Red sculpt strokes will remove geometry from the keep set.'
     );
   }
-  toggleSelectionMode() {
+  toggleSculptMode() {
     if (!this.activeAssetId || !this.assetInstances.get(this.activeAssetId)) {
-      this.setStatus('Load or generate an asset before entering selection mode.');
+      this.setStatus('Load or generate an asset before enabling sculpt painting.');
       return;
     }
 

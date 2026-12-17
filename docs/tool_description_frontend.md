@@ -55,7 +55,7 @@ Their roles are:
 - `Sam3dWorkspaceScene.js`: the main application controller, scene graph owner, UI manager, and workflow state machine.
 - `Sam3dApiClient.js`: frontend wrapper around backend routes for generation, composition, jobs, workspaces, and Nano Banana requests.
 - `MeshSelectionController.js`: mesh brush selection logic and selection visualization.
-- `TransformGizmoController.js`: translation / rotation / scale gizmo logic for manipulating assets in the scene.
+- `TransformGizmoController.js`: translation sphere interaction for moving authored asset roots.
 
 ## Runtime Modes and URL Flags
 
@@ -126,7 +126,7 @@ Segment mode lets the user specify which parts of each generated mesh should be 
 The workflow is:
 
 1. move through assets one at a time,
-2. enable selection mode,
+2. enable sculpt painting,
 3. paint keep/discard regions with a brush,
 4. inspect the kept-only preview,
 5. move to the next or previous asset.
@@ -135,7 +135,7 @@ The mesh selection tool is brush-based and vertex-driven. The frontend stores se
 
 Segment mode includes:
 
-- `Select: ON/OFF`
+- `Sculpt: ON/OFF`
 - `Mode: Keep/Drop`
 - brush size controls with preset sizes
 - `Previous` / `Next`
@@ -149,10 +149,17 @@ Selection is deliberately non-destructive at the frontend geometry level. The se
 
 Compose mode lets the user arrange generated assets in 3D space and then request a composed result from the backend.
 
+Far-field targeting uses the candidate chooser. A single unambiguous candidate
+selects directly; multiple exact or conic candidates open the chooser. Near-field
+targeting is always enabled alongside the aiming ray, with exact ray stacks
+retaining priority. Pinch selection commits on release, and the ray remains
+available when hand tracking is unavailable.
+
 The user can:
 
 - select assets sequentially,
-- move, rotate, and scale them with the transform gizmo,
+- move them with the translation sphere and rotate or scale them with the
+  workspace controls or combined two-hand gesture,
 - duplicate an asset,
 - delete an asset,
 - reset an asset to the hand,
@@ -299,25 +306,23 @@ This wrapper-based design is critical because the backend compose path assumes t
 
 ## Transform Gizmo
 
-The transform gizmo is implemented in `TransformGizmoController.js`.
+The translation sphere is implemented in `TransformGizmoController.js`.
+Rotation and scale are handled by the workspace controls and the combined
+two-hand gesture controller; the original axis rotation rings and scale cube
+have been removed.
 
-It supports:
+The sphere supports XR direct-grab interaction, visual hover feedback, and
+opacity changes based on proximity.
 
-- translation,
-- axis rotation,
-- scaling,
-- XR direct-grab interaction,
-- visual hover feedback,
-- opacity changes based on proximity.
-
-The gizmo is rendered semi-transparently when idle and becomes more opaque when the user's hand or controller is close enough to interact with it.
+The sphere is rendered semi-transparently when idle and becomes more opaque when the user's hand or controller is close enough to interact with it.
 
 It is used in:
 
 - native compose mode,
 - Nano Banana baseline 3D mode.
 
-The gizmo controller operates directly on the authored asset root, not on child meshes or helper geometry.
+The translation sphere and two-hand controller operate directly on the authored
+asset root, not on child meshes or helper geometry.
 
 ## Mesh Selection System
 

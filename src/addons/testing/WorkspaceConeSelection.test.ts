@@ -30,22 +30,21 @@ function controller() {
   return source;
 }
 
-function makePicker(selectionMode = 'nearest', options = {}) {
+function makePicker(options = {}) {
   return new WorkspaceAssetInteractionController({
     sceneRoot: new THREE.Group(),
     outlinesEnabled: false,
-    selectionMode,
     ...options,
   });
 }
 
 describe('workspace asset cone selection', () => {
   it('selects small off-axis surfaces within an angular tolerance at different distances', () => {
-    const picker = makePicker('nearest', {coneHalfAngleDegrees: 3});
+    const picker = makePicker({coneHalfAngleDegrees: 3});
     const small = assetAt(2, 2);
     picker.registerAsset('small', small.root, small.content);
     const source = controller();
-    expect(picker.pickHit(forward())).toBeNull();
+    expect(picker.collectSelectionHits(forward())).toHaveLength(0);
     expect(picker.updateHover(source)).toBe('small');
     expect(picker.hoverHitsByController.get(source)?.conic).toBe(true);
     picker.coneHalfAngleDegrees = 1;
@@ -57,10 +56,8 @@ describe('workspace asset cone selection', () => {
     expect(picker.updateHover(source)).toBeNull();
   });
 
-  it.each(['nearest', 'cycle', 'chooser'])(
-    'prefers a direct hit over a closer cone candidate in %s mode',
-    (mode) => {
-      const picker = makePicker(mode);
+  it('prefers a direct hit over a closer cone candidate', () => {
+      const picker = makePicker();
       const direct = assetAt(0, 5);
       const offAxis = assetAt(0.5, 1);
       picker.registerAsset('direct', direct.root, direct.content);
@@ -69,12 +66,11 @@ describe('workspace asset cone selection', () => {
       expect(
         picker.collectSelectionHits(forward()).map((hit) => hit.assetId)
       ).toEqual(['direct']);
-    }
-  );
+  });
 
-  it('ranks angular proximity before depth and limits chooser and cycle candidates to angular peers', () => {
+  it('ranks angular proximity before depth and limits chooser candidates to angular peers', () => {
     const onChoose = vi.fn();
-    const picker = makePicker('chooser', {onChoose});
+    const picker = makePicker({onChoose});
     for (const [id, angle, depth] of [
       ['best', 1, 4],
       ['peer', 1.1, 2],
@@ -89,21 +85,11 @@ describe('workspace asset cone selection', () => {
     expect(picker.beginSelection(source)).toBe('peer');
     picker.endSelection(source, {released: true});
     expect(onChoose).toHaveBeenCalledExactlyOnceWith(['peer', 'best'], source);
-    picker.selectionMode = 'nearest';
-    picker.removeController(source);
-    expect(picker.updateHover(source)).toBe('best');
-    picker.selectionMode = 'cycle';
-    picker.setSelectedAsset('peer');
-    expect(picker.updateHover(source)).toBe('best');
-    picker.beginSelection(source);
-    expect(picker.endSelection(source, {released: true})).toBe('best');
     expect(picker.updateHover(source)).toBe('peer');
   });
 
-  it.each(['nearest', 'cycle', 'chooser'])(
-    'holds %s hover through small aim changes and a pinch',
-    (mode) => {
-      const picker = makePicker(mode);
+  it('holds chooser hover through small aim changes and a pinch', () => {
+      const picker = makePicker();
       const left = assetAt(-1, 2);
       const right = assetAt(1, 2);
       picker.registerAsset('left', left.root, left.content);
@@ -118,11 +104,10 @@ describe('workspace asset cone selection', () => {
       expect(picker.updateHover(source)).toBe('left');
       expect(picker.endSelection(source, {released: true})).toBe('left');
       expect(picker.updateHover(source)).toBe('right');
-    }
-  );
+  });
 
   it('keeps near contact and exact-only callers independent of cone fallback', () => {
-    const picker = makePicker('near');
+    const picker = makePicker();
     const offAxis = assetAt(2, 2);
     const near = assetAt(35, 2, 0.1);
     picker.registerAsset('off-axis', offAxis.root, offAxis.content);

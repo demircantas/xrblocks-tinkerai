@@ -80,13 +80,20 @@ The local static server now uses `Cache-Control: no-store`, which helps headset 
 
 ## Interaction tuning
 
-`WORKSPACE_INTERACTION_SETTINGS` in `Sam3dWorkspaceScene.js` controls the asset
-selection cone and aiming line. `coneHalfAngleDegrees` defaults to 3 degrees.
-Set it to 0 for exact-only targeting. Direct hits take priority, and depth
-cycling and the chooser include only angular peers when the ray misses.
-Near-field contact retains its existing priority over cone hits.
+The workspace uses the candidate chooser for far-field selection and always
+checks near-field contact as a complementary targeting path. A single
+unambiguous candidate selects directly; multiple exact or conic candidates open
+the chooser. Exact ray hits take priority over near-field contact when the ray
+crosses a stack. The selection cone defaults to 3 degrees and includes angular
+hysteresis for stable hover. Near-field targeting keeps its surface tolerance
+and exit padding.
 `rayDefaultLength` defaults to 3.5 meters in empty space and over assets.
 Over workspace UI, the ray ends at the aiming dot.
+
+The authored root remains the source of saved transforms. The white translation
+sphere moves the active asset. Rotation and scale remain available through the
+workspace controls, and the two-hand gesture applies combined scaling and
+rotation.
 
 Workspace model viewers load with autoplay disabled, including the cat.
 Animation support remains available to other XR Blocks viewers.
@@ -94,11 +101,20 @@ Animation support remains available to other XR Blocks viewers.
 ### Headset validation
 
 - Aim just beside a small or segmented asset and confirm its hover and click
-  agree. Aim directly at another asset and confirm the direct hit wins.
-- Test overlapping assets with nearest, cycle, and chooser modes. Confirm
-  unrelated nearby assets stay out of the chooser.
-- Touch a surface with the index fingertip and check near-field selection and
-  release. Test UI, painting, and manipulation ownership in each mode.
+  agree. Confirm a single candidate selects directly and a short pinch opens
+  the chooser only when multiple assets are candidates.
+- Test adjacent, overlapping, stacked, and enclosed assets. Confirm the chooser
+  order follows the first visible surface and excludes unrelated conic assets.
+- Open the chooser, select an item, then cancel it. Confirm selection state and
+  targeting resume correctly after cancellation.
+- Touch a surface with the index fingertip and check near-field tolerance,
+  hysteresis, release-to-select, and arbitration against an exact ray stack.
+  Disable hand tracking and confirm the ray still targets assets.
+- Move with the translation sphere, then use two hands to scale and rotate.
+  Save, reload, and confirm authored position, rotation, and scale persist.
+- Paint separate keep/discard regions on two assets. Confirm each segmentation
+  mask remains independent and contextual toolbox controls follow the active
+  asset and tool state.
 - Point into empty space and across an asset. Check that the thin ray follows
   the tracked aim at full length. Verify the aiming dot over controls and
   backgrounds in Generate, Segment, Compose, and Debug. Check suppression
@@ -140,6 +156,3 @@ http://localhost:8080/samples/sam3d_workspace/?backendUrl=http://localhost:8790&
 - The Python backend stores generation request metadata and saved workspaces under `samples/sam3d_workspace/server/data/`.
 - The mock backend returns a stable asset contract with `assetId`, `glbUrl`, `thumbnailUrl`, `latentHandle`, and `metadata.prompt`.
 - This keeps the frontend aligned with the intended SAM3D server contract before the real backend exists.
-
-
-
