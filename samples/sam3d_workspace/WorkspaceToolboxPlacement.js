@@ -10,7 +10,6 @@ const TRANSFORM_EPSILON = 1e-5;
 const OCCLUSION_ORIGIN_EPSILON = 1e-4;
 const MIN_VIEWER_CLEARANCE =
   0.24 + Math.hypot(TOOLBOX_SIZE.width / 2, TOOLBOX_SIZE.height / 2);
-const ASSET_VIEWER_CLEARANCE = 0.02;
 const SAMPLE_OFFSETS = [-0.49, 0, 0.49];
 const SHOW_DOT = Math.cos(THREE.MathUtils.degToRad(35));
 const HIDE_DOT = Math.cos(THREE.MathUtils.degToRad(45));
@@ -220,7 +219,7 @@ export class WorkspaceToolboxPlacement {
     const selectedMoved = this.sceneMovedRoots.has(selected.root);
     if (selectedMoved) this.pendingAnchorUpdate = true;
     if (locked && this.visible && this.hasAnchor) {
-      if (!this.isPositionSafe(selected, this.placement.position)) {
+      if (!this.isPositionSafe(this.placement.position)) {
         this.visible = false;
         return null;
       }
@@ -247,7 +246,7 @@ export class WorkspaceToolboxPlacement {
     // toward the viewer, so walking around it doesn't leave a blank back side.
     this.faceViewer(this.placement.position, this.placement.rotation);
     const anchorSafe =
-      !this.hasAnchor || this.isPositionSafe(selected, this.placement.position);
+      !this.hasAnchor || this.isPositionSafe(this.placement.position);
     if (!anchorSafe) {
       this.visible = false;
       return null;
@@ -299,7 +298,7 @@ export class WorkspaceToolboxPlacement {
 
     const {position, rotation} = this.placement;
     const current =
-      this.hasAnchor && this.isPositionSafe(selected, position)
+      this.hasAnchor && this.isPositionSafe(position)
         ? this.blockedSamples(position, rotation)
         : Infinity;
     if (current === 0) {
@@ -309,7 +308,7 @@ export class WorkspaceToolboxPlacement {
         this.positionAtEdge(selected, this.homeSide, this.candidatePosition);
         this.faceViewer(this.candidatePosition, this.candidateRotation);
         if (
-          this.isPositionSafe(selected, this.candidatePosition) &&
+          this.isPositionSafe(this.candidatePosition) &&
           this.blockedSamples(
             this.candidatePosition,
             this.candidateRotation
@@ -329,7 +328,7 @@ export class WorkspaceToolboxPlacement {
     for (const side of this.candidates) {
       this.positionAtEdge(selected, side, this.candidatePosition);
       this.faceViewer(this.candidatePosition, this.candidateRotation);
-      if (!this.isPositionSafe(selected, this.candidatePosition)) continue;
+      if (!this.isPositionSafe(this.candidatePosition)) continue;
       const blocked = this.blockedSamples(
         this.candidatePosition,
         this.candidateRotation
@@ -369,13 +368,9 @@ export class WorkspaceToolboxPlacement {
     if (this.gizmo?.root.visible) this.addOccluder(this.gizmo);
   }
 
-  isPositionSafe(selected, position) {
-    const assetCenterDistance = this.eye.distanceTo(this.center);
-    const minimumDistance = Math.max(
-      MIN_VIEWER_CLEARANCE,
-      assetCenterDistance + ASSET_VIEWER_CLEARANCE
-    );
-    return position.distanceTo(this.eye) >= minimumDistance;
+  isPositionSafe(position) {
+    // A sideways head movement can bring the card closer than the asset.
+    return position.distanceTo(this.eye) >= MIN_VIEWER_CLEARANCE;
   }
 
   addOccluder(entry) {
