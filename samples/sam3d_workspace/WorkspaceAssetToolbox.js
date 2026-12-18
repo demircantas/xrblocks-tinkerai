@@ -17,7 +17,7 @@ export class WorkspaceAssetToolbox {
     this.onAction = onAction;
     this.assetId = null;
     this.mode = null;
-    this.confirmingDelete = false;
+    this.confirmation = null;
     this.revision = 0;
     this.interactingSources = new Set();
     this.buttons = new Map();
@@ -48,14 +48,20 @@ export class WorkspaceAssetToolbox {
       style: {height: 32, fontSize: 22, color: '#ffffff'},
     });
     this.card.add(this.title);
+    this.confirmationText = new xb.UIText({
+      text: '',
+      style: {height: 32, fontSize: 17, color: '#e2e8f0'},
+    });
+    this.card.add(this.confirmationText);
 
     this.rows = [];
     for (const actions of [
       ['select', 'paint'],
       ['chooseAsset', 'duplicate'],
-      ['keep', 'drop'],
-      ['preview', 'hand', 'delete'],
-      ['cancel', 'confirmDelete'],
+      ['keep', 'drop', 'resetSegmentation'],
+      ['undo', 'redo', 'preview', 'hand'],
+      ['delete'],
+      ['cancel', 'confirmResetSegmentation', 'confirmDelete'],
     ]) {
       const modeRow = actions[0] === 'select';
       const row = new xb.UIPanel({
@@ -77,12 +83,12 @@ export class WorkspaceAssetToolbox {
           },
           style: {
             flexBasis: 0,
-            flexGrow: 1,
-            fontSize: 20,
+            flexGrow: action === 'resetSegmentation' ? 1.6 : 1,
+            fontSize: action === 'resetSegmentation' ? 16 : 20,
             borderRadius: 6,
             color: '#ffffff',
             backgroundColor:
-              action === 'delete' || action === 'confirmDelete'
+              action === 'delete' || action === 'confirmDelete' || action === 'confirmResetSegmentation'
                 ? '#9f1239'
                 : '#243b53',
             ':hover': {backgroundColor: '#365f82'},
@@ -132,8 +138,9 @@ export class WorkspaceAssetToolbox {
     });
     this.radiusRow.add(this.radiusLabel, this.radiusSlider);
     // Place the track between the operation buttons and the asset actions.
-    this.card.remove(this.rows[3], this.rows[4]);
-    this.card.add(this.rows[3], this.rows[4]);
+    const trailingRows = this.rows.slice(3);
+    this.card.remove(...trailingRows);
+    this.card.add(...trailingRows);
 
     const slider = this.radiusSlider;
     const start = slider.onObjectSelectStart.bind(slider);
@@ -163,20 +170,38 @@ export class WorkspaceAssetToolbox {
       !this.card.visible ||
       !this.card.xb.interactionEnabled ||
       this.card.xb.pointerEvents !== 'auto' ||
+      button?.disabled ||
       button?.xb.pointerEvents !== 'auto'
     )
       return;
-    if (
-      action === 'delete' ||
-      action === 'cancel' ||
-      action === 'confirmDelete'
-    ) {
-      this.confirmingDelete = action === 'delete';
+    if (action === 'cancel') {
+      this.confirmation = null;
       this.revision += 1;
       this.render();
-      if (action !== 'confirmDelete') return;
+      return;
+    }
+    if (action === 'delete' || action === 'resetSegmentation') {
+      if (this.onAction(action, this.assetId) === false) return;
+      this.confirmation = action === 'delete' ? 'remove' : 'reset';
+      this.revision += 1;
+      this.render();
+      return;
+    }
+    if (action === 'confirmDelete' || action === 'confirmResetSegmentation') {
+      const expected = action === 'confirmDelete' ? 'remove' : 'reset';
+      if (this.confirmation !== expected) return;
+      if (this.onAction(action, this.assetId) === false) return;
+      this.confirmation = null;
+      this.revision += 1;
+      this.render();
+      return;
     }
     this.onAction(action, this.assetId);
+  }
+
+  invalidatePendingPresses() {
+    this.revision += 1;
+    this.confirmation = null;
   }
 
   update({
@@ -188,6 +213,8 @@ export class WorkspaceAssetToolbox {
     paintMode,
     viewMode,
     brushRadius,
+    history,
+    canResetSegmentation,
     visible,
     interactive,
     chooserOpen,
@@ -197,16 +224,20 @@ export class WorkspaceAssetToolbox {
       assetId !== this.assetId ||
       mode !== this.mode ||
       paintEnabled !== this.state?.paintEnabled ||
+      history?.undoCount !== this.state?.history?.undoCount ||
+      history?.redoCount !== this.state?.history?.redoCount ||
+      interactive !== this.interactive ||
       isVisible !== this.isVisible
     ) {
-      this.confirmingDelete = false;
+      this.confirmation = null;
       this.revision += 1;
       this.interactingSources.clear();
     }
     this.isVisible = isVisible;
+    this.interactive = interactive;
     this.assetId = assetId;
     this.mode = mode;
-    this.state = {assetLabel, paintEnabled, canChooseAsset, paintMode, viewMode, brushRadius};
+    this.state = {assetLabel, paintEnabled, canChooseAsset, paintMode, viewMode, brushRadius, history, canResetSegmentation};
     this.card.visible = isVisible;
     if (!interactive || !this.card.visible) this.interactingSources.clear();
     this.card.xb.interactionEnabled = interactive && this.card.visible;
@@ -217,17 +248,25 @@ export class WorkspaceAssetToolbox {
   render() {
     const segment = this.mode === 'segment';
     const compose = this.mode === 'compose';
+    const generate = this.mode === 'generate';
     const hasAsset = !!this.assetId;
-    const editing = !this.confirmingDelete;
+    const main = !this.confirmation;
     const painting = !!this.state?.paintEnabled;
-    const showModes = editing && hasAsset && segment;
+    const showModes = main && hasAsset && segment;
     const showChooser = showModes && !painting && this.state?.canChooseAsset;
-    const showDuplicate = editing && hasAsset && compose;
-    const [modeRow, assetRow, operationRow, actionRow, confirmationRow] = this.rows;
-    const title = this.confirmingDelete
-      ? `Delete ${this.state?.assetLabel || 'this asset'}?`
-      : this.state?.assetLabel || 'Asset';
+    const showDuplicate = main && hasAsset && compose;
+    const showRemove = main && hasAsset && ((segment && !painting) || compose || generate);
+    const [modeRow, assetRow, operationRow, actionRow, removeRow, confirmationRow] = this.rows;
+    const label = this.state?.assetLabel || 'Asset';
+    const title = this.confirmation === 'reset' ? `Reset ${label}?`
+      : this.confirmation === 'remove' ? `Remove ${label}?`
+      : label;
     if (this.title.text !== title) this.title.text = title;
+    const detail = this.confirmation === 'reset' ? 'Restore all vertices. Pose stays unchanged.'
+      : this.confirmation === 'remove' ? 'Remove this workspace instance.' : '';
+    if (this.confirmationText.text !== detail) this.confirmationText.text = detail;
+    this.confirmationText.visible = !!this.confirmation;
+    this.confirmationText.style.display = this.confirmation ? 'flex' : 'none';
     this.setRow(modeRow, showModes, {select: true, paint: true}, MODE_BUTTON_HEIGHT);
     this.setRow(assetRow, showChooser || showDuplicate, {
       chooseAsset: showChooser,
@@ -236,22 +275,27 @@ export class WorkspaceAssetToolbox {
     this.setRow(operationRow, showModes && painting, {
       keep: true,
       drop: true,
+      resetSegmentation: true,
     });
-    this.setRow(actionRow, editing && hasAsset, {
+    this.setRow(actionRow, main && hasAsset, {
+      undo: segment && painting,
+      redo: segment && painting,
       preview: segment,
       hand: !segment || !this.state?.paintEnabled,
-      delete: true,
     });
-    this.setRow(confirmationRow, this.confirmingDelete, {
+    this.setRow(removeRow, showRemove, {delete: true});
+    this.setRow(confirmationRow, !!this.confirmation, {
       cancel: true,
-      confirmDelete: true,
+      confirmResetSegmentation: this.confirmation === 'reset',
+      confirmDelete: this.confirmation === 'remove',
     });
     const rowCount =
       (showModes ? 1 : 0) +
       (showChooser || showDuplicate ? 1 : 0) +
       (showModes && painting ? 2 : 0) +
-      (editing && hasAsset ? 1 : 0) +
-      (this.confirmingDelete ? 1 : 0);
+      (main && hasAsset ? 1 : 0) +
+      (showRemove ? 1 : 0) +
+      (this.confirmation ? 2 : 0);
     const height = Math.min(TOOLBOX_SIZE.height, Math.max(0.18, 0.06 + rowCount * 0.06));
     if (this.card.size.height !== height) this.card.size.height = height;
     this.setLabel('select', 'Select');
@@ -260,14 +304,28 @@ export class WorkspaceAssetToolbox {
     this.setLabel('drop', '− Drop');
     this.setLabel('duplicate', 'Duplicate');
     this.setLabel('chooseAsset', 'Choose asset');
+    this.setLabel('undo', 'Undo');
+    this.setLabel('redo', 'Redo');
+    for (const action of ['undo', 'redo']) {
+      const button = this.buttons.get(action);
+      button.disabled = !this.state?.history?.[action === 'undo' ? 'canUndo' : 'canRedo'];
+    }
+    this.buttons.get('resetSegmentation').disabled = !this.state?.canResetSegmentation;
+    for (const action of ['undo', 'redo', 'preview', 'hand']) {
+      const button = this.buttons.get(action);
+      const size = painting && segment ? 16 : 20;
+      if (button.style.fontSize !== size) button.style.fontSize = size;
+    }
     this.setLabel(
       'preview',
       this.state?.viewMode === 'kept-only' ? 'Full view' : 'Kept view'
     );
     this.setLabel('hand', 'To hand');
-    this.setLabel('delete', 'Delete');
+    this.setLabel('resetSegmentation', 'Reset segmentation');
+    this.setLabel('delete', 'Remove from workspace');
     this.setLabel('cancel', 'Cancel');
-    this.setLabel('confirmDelete', 'Delete');
+    this.setLabel('confirmDelete', 'Remove');
+    this.setLabel('confirmResetSegmentation', 'Reset');
     this.setActive('select', !painting, '#00676b', '#111e30');
     this.setActive('paint', painting, '#00676b', '#111e30');
     this.setActive('keep', this.state?.paintMode === 'keep', KEEP_COLOR);
@@ -278,7 +336,7 @@ export class WorkspaceAssetToolbox {
   updateRadiusControl() {
     const slider = this.radiusSlider;
     const shown = this.mode === 'segment' && !!this.assetId &&
-      this.state?.paintEnabled && !this.confirmingDelete;
+      this.state?.paintEnabled && !this.confirmation;
     const display = shown ? 'flex' : 'none';
     if (this.radiusRow.style.display !== display) this.radiusRow.style.display = display;
     this.radiusRow.visible = !!shown;
@@ -298,7 +356,7 @@ export class WorkspaceAssetToolbox {
     if (this.radiusLabel.text !== text) this.radiusLabel.text = text;
   }
 
-  setRow(row, visible, actions, height = this.mode === 'segment' && this.state?.paintEnabled ? 36 : undefined) {
+  setRow(row, visible, actions, height = 36) {
     const display = visible ? 'flex' : 'none';
     if (row.style.display !== display) row.style.display = display;
     row.visible = !!visible;

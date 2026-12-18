@@ -6,6 +6,7 @@ import {WorkspaceCard} from './WorkspaceUI.js';
 
 import {Sam3dApiClient} from './Sam3dApiClient.js';
 import {MeshSelectionController} from './MeshSelectionController.js';
+import {WorkspaceSegmentationHistory} from './WorkspaceSegmentationHistory.js';
 import {TransformGizmoController} from './TransformGizmoController.js';
 import {
   DEFAULT_CONE_HALF_ANGLE_DEGREES,
@@ -244,6 +245,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.workspaceCatalogIndex = 0;
     this.activeAssetId = null;
     this.selectionController = null;
+    this.segmentationHistory = new WorkspaceSegmentationHistory();
+    this.debugResetConfirmationAssetId = null;
+    this.legacyRemovalConfirmation = null;
+    this.confirmationRevision = 0;
     this.assetInteractionController = null;
     this.twoHandScaleController = null;
     this.transformGizmoController = null;
@@ -648,7 +653,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
       width: 0.88,
       height: 0.58,
     });
-    this.clearSelectionButton.onTriggered = () => this.clearSelection();
+    this.clearSelectionButton.onTriggered = () => this.debugResetConfirmationAssetId
+      ? this.cancelDebugSegmentationReset() : this.requestDebugSegmentationReset();
 
     this.toggleKeptOnlyButton = selectionActionsRow.addCol({weight: 0.5}).addTextButton({
       text: 'View: Full',
@@ -659,7 +665,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       width: 0.88,
       height: 0.58,
     });
-    this.toggleKeptOnlyButton.onTriggered = () => this.toggleActiveAssetViewMode();
+    this.toggleKeptOnlyButton.onTriggered = () => this.debugResetConfirmationAssetId
+      ? this.confirmDebugSegmentationReset(this.toggleKeptOnlyButton) : this.toggleActiveAssetViewMode();
+    this.trackConfirmationPress(this.toggleKeptOnlyButton);
 
     selectionGrid.addRow({weight: 0.1}).addText({
       text: 'Selection edits apply to the active asset only.',
@@ -936,7 +944,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       width: 0.88,
       height: 0.58,
     });
-    this.catalogLoadButton.onTriggered = () => this.loadCatalogAsset();
+    this.catalogLoadButton.onTriggered = () => this.isConfirmingLegacyRemoval('asset')
+      ? this.confirmLegacyRemoval('asset', this.catalogLoadButton) : this.loadCatalogAsset();
+    this.trackConfirmationPress(this.catalogLoadButton);
 
     this.catalogDeleteButton = catalogButtonsBottom.addCol({weight: 0.5}).addTextButton({
       text: 'Delete Asset',
@@ -947,7 +957,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
       width: 0.88,
       height: 0.58,
     });
-    this.catalogDeleteButton.onTriggered = () => this.deleteSelectedCatalogAsset();
+    this.catalogDeleteButton.onTriggered = () => this.isConfirmingLegacyRemoval('asset')
+      ? this.cancelLegacyRemoval() : this.requestLegacyRemoval('asset');
 
     libraryGrid.addRow({weight: 0.12}).addText({
       text: 'Catalog buttons operate on backend assets. Save/Load WS operate on workspaces.',
@@ -1046,7 +1057,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       width: 0.82,
       height: 0.58,
     });
-    this.workspaceCatalogLoadButton.onTriggered = () => this.loadSelectedWorkspaceCatalogItem();
+    this.workspaceCatalogLoadButton.onTriggered = () => this.isConfirmingLegacyRemoval('workspace')
+      ? this.confirmLegacyRemoval('workspace', this.workspaceCatalogLoadButton) : this.loadSelectedWorkspaceCatalogItem();
+    this.trackConfirmationPress(this.workspaceCatalogLoadButton);
 
     this.workspaceCatalogDeleteButton = workspaceButtonsBottom.addCol({weight: 1 / 3}).addTextButton({
       text: 'Delete WS',
@@ -1057,7 +1070,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
       width: 0.82,
       height: 0.58,
     });
-    this.workspaceCatalogDeleteButton.onTriggered = () => this.deleteSelectedWorkspaceCatalogItem();
+    this.workspaceCatalogDeleteButton.onTriggered = () => this.isConfirmingLegacyRemoval('workspace')
+      ? this.cancelLegacyRemoval() : this.requestLegacyRemoval('workspace');
 
     const workspaceButtonsCompose = libraryGrid.addRow({weight: 0.14});
     this.workspaceComposeButton = workspaceButtonsCompose.addCol({weight: 1}).addTextButton({
@@ -1194,6 +1208,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       }
     }
 
+    this.trackConfirmationPress(this.userFlowButtons[5]);
     const composeRow = userGrid.addRow({weight: 0.12});
     this.userFlowComposeRow = composeRow.element;
     this.userFlowComposeButton = composeRow.addTextButton({
@@ -1264,6 +1279,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       paintMode: this.selectionController?.getPaintMode?.() || 'discard',
       viewMode: asset?.viewMode || 'full',
       brushRadius: this.selectionController?.getBrushRadius?.(),
+      history: this.segmentationHistory.getStatus(asset?.assetId),
+      canResetSegmentation: !!asset && this.selectionController?.activeAssetId === asset.assetId &&
+        this.selectionController.getSelectionCount() < this.selectionController.totalVertexCount,
       visible: !this.debugUiEnabled && this.workspaceModeCaptureDepth === 0 &&
         this.toolboxPlacementAvailable !== false,
       interactive: !this.workspaceModeTransition,
@@ -1324,7 +1342,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   handleAssetToolboxAction(action, assetId) {
     if (!assetId || assetId !== this.activeAssetId || !this.getAssetRoot(assetId) ||
         this.debugUiEnabled || this.assetChooser?.group || this.workspaceModeTransition ||
-        this.hasActiveWorkspaceGesture()) return;
+        this.hasActiveWorkspaceGesture()) return false;
     switch (action) {
       case 'select':
       case 'paint':
@@ -1357,6 +1375,24 @@ export class Sam3dWorkspaceScene extends xb.Script {
       case 'preview':
         if (this.userFlowMode === 'segment') this.toggleActiveAssetViewMode();
         break;
+      case 'undo':
+      case 'redo':
+        if (this.userFlowMode === 'segment' && this.isSelectionMode &&
+            this.selectionController?.activeAssetId === assetId) {
+          this.selectionController.moveSegmentationHistory(action);
+        }
+        break;
+      case 'delete':
+      case 'resetSegmentation':
+        // Opening a confirmation must respect the same gesture guard as committing it.
+        return true;
+      case 'confirmResetSegmentation':
+        if (this.selectionController?.activeAssetId !== assetId ||
+            this.selectionController.getSelectionCount() >= this.selectionController.totalVertexCount) {
+          return false;
+        }
+        this.clearSelection();
+        break;
       case 'duplicate':
         if (this.userFlowMode === 'compose') {
           this.duplicateActiveAsset().catch((error) => {
@@ -1373,6 +1409,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         break;
     }
     this.updateAssetToolbox();
+    return true;
   }
 
   createWorkspaceModeNavigation(parent = this.userFlowPanel) {
@@ -1503,6 +1540,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   claimWorkspaceSource(controller, kind) {
     this.workspaceGestureOwners.set(controller, {kind, inputSource: controller.inputSource});
+    if (this.debugResetConfirmationAssetId) this.cancelDebugSegmentationReset();
+    if (this.legacyRemovalConfirmation) this.cancelLegacyRemoval();
+    if (this.assetToolbox?.confirmation) {
+      this.assetToolbox.invalidatePendingPresses();
+      this.updateAssetToolbox();
+    }
   }
 
   releaseWorkspaceSource(controller) {
@@ -2028,6 +2071,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const waitingForConfirm = this.userFlowAwaitingPromptConfirmation;
     const isCompositeMode = this.isNanobananaCompositeMode();
     const is3dMode = this.isNanobanana3dMode();
+    const confirmingMeshRemoval = is3dMode && this.isConfirmingLegacyRemoval('mesh');
+    if (this.legacyRemovalConfirmation?.kind === 'mesh' && !confirmingMeshRemoval) {
+      this.legacyRemovalConfirmation = null;
+      this.confirmationRevision += 1;
+    }
     const referenceCount = this.nanobananaResults.length;
     const compositeCount = this.nanobananaCompositeResults.length;
     const meshCount = this.workspaceState.assets.length;
@@ -2087,6 +2135,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         : this.getUserFlowPromptActionLabel(waitingForConfirm),
       backgroundColor: is3dMode ? (meshCount > 1 ? '#334155' : '#1f2937') : '#9a3412',
       onTriggered: () => is3dMode ? this.stepActiveAsset(-1) : this.handleUserFlowRecordAction(),
+      visible: !confirmingMeshRemoval,
     });
 
     this.configureUserFlowButton(SLOT_PRIMARY_RIGHT, {
@@ -2096,21 +2145,28 @@ export class Sam3dWorkspaceScene extends xb.Script {
       visible: waitingForConfirm ? showAddPromptButton : !is3dMode && !isCompositeMode,
     });
 
+    if (confirmingMeshRemoval) {
+      this.userFlowDetailText.text = `Remove ${this.activeAssetId} from this workspace?`;
+    }
     this.configureUserFlowButton(SLOT_SECONDARY_LEFT, {
-      text: is3dMode ? 'Delete Mesh' : 'Confirm',
+      text: is3dMode ? (confirmingMeshRemoval ? 'Cancel' : 'Remove Mesh') : 'Confirm',
       backgroundColor: is3dMode
         ? (meshCount ? '#b91c1c' : '#1f2937')
         : waitingForConfirm
           ? (isCompositeMode ? MODE_COMPOSE_COLOR : MODE_GENERATE_COLOR)
           : '#1f2937',
-      onTriggered: () => is3dMode ? this.deleteActiveAssetFromWorkspace() : this.confirmUserFlowGeneratePrompt(),
+      onTriggered: () => is3dMode
+        ? (confirmingMeshRemoval ? this.cancelLegacyRemoval() : this.requestLegacyRemoval('mesh'))
+        : this.confirmUserFlowGeneratePrompt(),
       visible: is3dMode || waitingForConfirm,
     });
 
     this.configureUserFlowButton(SLOT_SECONDARY_RIGHT, {
-      text: is3dMode ? 'Next Mesh' : 'Cancel',
+      text: is3dMode ? (confirmingMeshRemoval ? 'Confirm remove' : 'Next Mesh') : 'Cancel',
       backgroundColor: is3dMode ? (meshCount > 1 ? '#334155' : '#1f2937') : '#6b7280',
-      onTriggered: () => is3dMode ? this.stepActiveAsset(1) : this.cancelUserFlowGeneratePrompt(),
+      onTriggered: () => is3dMode
+        ? (confirmingMeshRemoval ? this.confirmLegacyRemoval('mesh', this.userFlowButtons[SLOT_SECONDARY_RIGHT]) : this.stepActiveAsset(1))
+        : this.cancelUserFlowGeneratePrompt(),
       visible: is3dMode || waitingForConfirm,
     });
 
@@ -2499,6 +2555,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   createSelectionController() {
     this.selectionController = new MeshSelectionController({
       sceneRoot: this,
+      segmentationHistory: this.segmentationHistory,
       getHandBrushPoint: (source, target) => this.getNearFieldPoint(source, target),
       onSelectionChanged: ({assetId, selections}) => {
         this.handleSelectionChanged(assetId, selections);
@@ -2813,6 +2870,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
       ? this.getAssetRecord(this.activeAssetId)
       : null;
     const viewMode = activeAssetRecord?.viewMode || 'full';
+    if (this.debugResetConfirmationAssetId !== this.activeAssetId) this.debugResetConfirmationAssetId = null;
+    const confirmingReset = !!this.debugResetConfirmationAssetId;
 
     this.sculptModeButton.text = hasTarget
       ? this.isSelectionMode
@@ -2828,9 +2887,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.paintModeButton.text = paintMode === 'keep' ? 'Mode: Keep' : 'Mode: Drop';
     applyTextButtonBackgroundColor(this.paintModeButton, paintMode === 'keep' ? '#166534' : '#991b1b');
 
-    applyTextButtonBackgroundColor(this.clearSelectionButton, hasTarget ? '#4b5563' : '#1f2937');
+    this.clearSelectionButton.text = confirmingReset ? 'Cancel' : 'Reset segmentation';
+    applyTextButtonBackgroundColor(this.clearSelectionButton, confirmingReset ? '#9f1239' : hasTarget ? '#4b5563' : '#1f2937');
     if (this.toggleKeptOnlyButton) {
-      this.toggleKeptOnlyButton.text = viewMode === 'kept-only'
+      this.toggleKeptOnlyButton.text = confirmingReset ? 'Confirm reset' : viewMode === 'kept-only'
         ? 'View: Kept'
         : 'View: Full';
       applyTextButtonBackgroundColor(this.toggleKeptOnlyButton, hasTarget
@@ -2955,7 +3015,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
   deleteActiveAssetFromWorkspace() {
     const assetCount = this.workspaceState.assets.length;
     if (!assetCount || !this.activeAssetId) {
-      this.setStatus('No active asset is selected to delete.');
+      this.setStatus('No active asset is selected to remove.');
       return;
     }
 
@@ -2980,9 +3040,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.updateUserFlowUi();
       if (!this.debugUiEnabled) {
         this.enterGenerateMode();
-        this.setStatus('Deleted ' + deletedAssetId + '. No assets remain, so generate mode is active again.');
+        this.setStatus('Removed ' + deletedAssetId + ' from the workspace. Generate mode is active again.');
       } else {
-        this.setStatus('Deleted ' + deletedAssetId + ' from the workspace.');
+        this.setStatus('Removed ' + deletedAssetId + ' from the workspace.');
       }
       return;
     }
@@ -2990,7 +3050,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const nextIndex = Math.min(deletedIndex, this.workspaceState.assets.length - 1);
     const nextAsset = this.workspaceState.assets[nextIndex] || this.workspaceState.assets[this.workspaceState.assets.length - 1];
     this.setActiveAsset(nextAsset.assetId);
-    this.setStatus('Deleted ' + deletedAssetId + '. Active asset: ' + nextAsset.assetId + '.');
+    this.setStatus('Removed ' + deletedAssetId + ' from the workspace. Active asset: ' + nextAsset.assetId + '.');
   }
 
   updateActiveAssetTransformRecord() {
@@ -3576,6 +3636,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.updateTransformUi();
       return;
     }
+    if (this.debugResetConfirmationAssetId) this.cancelDebugSegmentationReset();
+    if (this.legacyRemovalConfirmation?.kind === 'mesh') this.cancelLegacyRemoval();
     this.selectionController?.cancelStroke();
     this.assetInteractionController?.cancelPendingSelections();
     this.cancelTwoHandScale();
@@ -3629,9 +3691,13 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   removeAssetInstance(assetId) {
+    if (this.debugResetConfirmationAssetId === assetId) this.cancelDebugSegmentationReset();
+    if (this.legacyRemovalConfirmation?.kind === 'mesh' &&
+        this.legacyRemovalConfirmation.id === assetId) this.cancelLegacyRemoval();
+    this.segmentationHistory.removeAsset(assetId);
     this.toolboxPlacement.removeAsset(assetId);
     this.assetChooser?.close();
-    if (assetId === this.activeAssetId) this.selectionController?.cancelStroke();
+    if (this.selectionController?.activeAssetId === assetId) this.selectionController.detach();
     this.twoHandScaleController?.cancel(assetId);
     for (const [source, claim] of this.twoHandScaleClaims) {
       if (claim.assetId === assetId) this.twoHandScaleClaims.delete(source);
@@ -3674,6 +3740,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     for (const assetId of [...this.assetInstances.keys()]) {
       this.removeAssetInstance(assetId);
     }
+    this.segmentationHistory.clear();
     this.syncSelectionController();
     this.syncTransformGizmo();
   }
@@ -3880,7 +3947,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (!model || !record?.selections?.length) return;
 
     const selections = new Map(record.selections.map(({nodePath, vertexIndices}) =>
-      [nodePath, new Set(vertexIndices || [])]));
+      [nodePath, vertexIndices || []]));
     const group = new THREE.Group();
     group.name = `${assetId}-full-segmentation-view`;
     group.userData.isDerivedKeptOnly = true;
@@ -3891,7 +3958,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     model.traverse((node) => {
       if (!node.isMesh || node.userData?.isDerivedKeptOnly ||
           node.userData?.isModelViewerHelper || !node.geometry?.attributes?.position) return;
-      const keep = selections.get(node.userData.selectionNodePath) || new Set();
+      const keep = selections.get(node.userData.selectionNodePath) || [];
       const preview = this.createFullSegmentationMesh(node, keep);
       if (!preview) return;
       preview.userData.isDerivedKeptOnly = true;
@@ -3909,8 +3976,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.assetDerivedViews.set(assetId, group);
   }
 
-  createFullSegmentationMesh(source, keep) {
+  createFullSegmentationMesh(source, vertexIndices) {
     const geometry = source.geometry;
+    // Build a transient membership table per mesh, without hashing every retained vertex.
+    const keep = new Uint8Array(geometry.attributes.position.count);
+    for (const index of vertexIndices) keep[index] = 1;
     const index = geometry.index;
     const count = index?.count ?? geometry.attributes.position.count;
     const materials = Array.isArray(source.material) ? source.material : [source.material];
@@ -3925,7 +3995,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         const a = index ? index.getX(i) : i;
         const b = index ? index.getX(i + 1) : i + 1;
         const c = index ? index.getX(i + 2) : i + 2;
-        const kept = keep.has(a) && keep.has(b) && keep.has(c);
+        const kept = keep[a] && keep[b] && keep[c];
         const key = materialIndex * 2 + (kept ? 0 : 1);
         if (!buckets.has(key)) buckets.set(key, []);
         buckets.get(key).push(a, b, c);
@@ -4128,11 +4198,15 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const assetRecord = {...assets[index], selections};
     const previousViewMode = assetRecord.viewMode;
     assets[index] = assetRecord;
+    if (this.debugResetConfirmationAssetId) this.confirmationRevision += 1;
+    this.debugResetConfirmationAssetId = null;
+    this.assetToolbox?.invalidatePendingPresses();
     if (this.promptText) this.updatePromptSummary();
     this.syncTransformGizmo();
 
     this.rebuildSegmentationView(assetId);
     this.applyAssetViewMode(assetId, {refreshUi: previousViewMode !== assetRecord.viewMode});
+    this.updateAssetToolbox();
   }
 
   syncSelectionController() {
@@ -4236,10 +4310,41 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.setStatus('No active asset is ready for selection editing.');
       return;
     }
+    if (this.hasActiveWorkspaceGesture()) {
+      this.setStatus('Finish the current interaction before resetting segmentation.');
+      return;
+    }
 
     this.selectionController.clearSelection();
     this.updateSelectionUi();
     this.setStatus(`Selection reset for ${this.activeAssetId}. Whole asset is implicitly kept again.`);
+  }
+
+  requestDebugSegmentationReset() {
+    const brush = this.selectionController;
+    if (!brush?.hasTarget() || this.hasActiveWorkspaceGesture() ||
+        brush.getSelectionCount() >= brush.totalVertexCount) return;
+    if (this.legacyRemovalConfirmation) this.cancelLegacyRemoval();
+    this.debugResetConfirmationAssetId = this.activeAssetId;
+    this.confirmationRevision += 1;
+    this.updateSelectionUi();
+    this.setStatus('Reset segmentation? All vertices will be restored. The pose stays unchanged.');
+  }
+
+  confirmDebugSegmentationReset(button = null) {
+    if (this.debugResetConfirmationAssetId !== this.activeAssetId ||
+        !this.activeAssetId || this.hasActiveWorkspaceGesture() ||
+        (button && button.userData.confirmationRevision !== this.confirmationRevision)) return;
+    this.debugResetConfirmationAssetId = null;
+    this.confirmationRevision += 1;
+    this.clearSelection();
+  }
+
+  cancelDebugSegmentationReset() {
+    this.debugResetConfirmationAssetId = null;
+    this.confirmationRevision += 1;
+    this.updateSelectionUi();
+    this.setStatus('Segmentation reset cancelled.');
   }
 
   async saveUserFlowWorkspaceOverwrite({createIfNeeded = false} = {}) {
@@ -4445,10 +4550,80 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.setStatus('Compose request failed.');
     }
   }
+  trackConfirmationPress(button) {
+    if (!button) return;
+    const start = button.onObjectSelectStart.bind(button);
+    button.onObjectSelectStart = (event) => {
+      button.userData.confirmationRevision = this.confirmationRevision;
+      start(event);
+    };
+  }
+
+  getLegacyRemovalId(kind) {
+    if (kind === 'mesh') return this.isNanobanana3dMode() ? this.activeAssetId : null;
+    if (kind === 'asset') return this.catalogItems[this.catalogIndex]?.assetId || null;
+    if (kind === 'workspace') return this.workspaceCatalogItems[this.workspaceCatalogIndex]?.workspaceId || null;
+    return null;
+  }
+
+  isConfirmingLegacyRemoval(kind) {
+    const id = this.getLegacyRemovalId(kind);
+    return !!id && this.legacyRemovalConfirmation?.kind === kind &&
+      this.legacyRemovalConfirmation.id === id;
+  }
+
+  refreshLegacyRemovalUi(kind) {
+    if (kind === 'asset') this.refreshCatalogUi();
+    if (kind === 'workspace') this.refreshWorkspaceCatalogUi();
+    if (kind === 'mesh' && this.userFlowButtons && this.isNanobanana3dMode()) {
+      this.updateNanobananaFlowUi();
+    }
+  }
+
+  requestLegacyRemoval(kind) {
+    const id = this.getLegacyRemovalId(kind);
+    if (!id || this.hasActiveWorkspaceGesture()) return false;
+    if (kind === 'asset' && !this.apiClient.useBackend) {
+      this.setStatus('Asset delete is only available when using the backend catalog.');
+      return false;
+    }
+    if (this.debugResetConfirmationAssetId) this.cancelDebugSegmentationReset();
+    if (this.legacyRemovalConfirmation) this.cancelLegacyRemoval();
+    this.legacyRemovalConfirmation = {kind, id};
+    this.confirmationRevision += 1;
+    this.refreshLegacyRemovalUi(kind);
+    return true;
+  }
+
+  cancelLegacyRemoval() {
+    const kind = this.legacyRemovalConfirmation?.kind;
+    this.legacyRemovalConfirmation = null;
+    this.confirmationRevision += 1;
+    if (kind) this.refreshLegacyRemovalUi(kind);
+  }
+
+  confirmLegacyRemoval(kind, button = null) {
+    if (!this.isConfirmingLegacyRemoval(kind) || this.hasActiveWorkspaceGesture() ||
+        (button && button.userData.confirmationRevision !== this.confirmationRevision)) return false;
+    this.cancelLegacyRemoval();
+    if (kind === 'mesh') this.deleteActiveAssetFromWorkspace();
+    if (kind === 'asset') void this.deleteSelectedCatalogAsset();
+    if (kind === 'workspace') void this.deleteSelectedWorkspaceCatalogItem();
+    return true;
+  }
+
   refreshCatalogUi() {
     if (!this.catalogText) {
       return;
     }
+
+    const confirming = this.isConfirmingLegacyRemoval('asset');
+    if (this.legacyRemovalConfirmation?.kind === 'asset' && !confirming) {
+      this.legacyRemovalConfirmation = null;
+      this.confirmationRevision += 1;
+    }
+    if (this.catalogLoadButton) this.catalogLoadButton.text = confirming ? 'Confirm delete' : 'Load Asset';
+    if (this.catalogDeleteButton) this.catalogDeleteButton.text = confirming ? 'Cancel' : 'Delete Asset';
 
     if (!this.catalogItems.length) {
       this.catalogText.text = 'Catalog: no assets loaded yet. Press Refresh to fetch backend assets.';
@@ -4459,7 +4634,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const item = this.catalogItems[index];
     const prompt = item?.metadata?.prompt || item?.assetId || 'Unnamed asset';
     const source = item?.sourceType || 'asset';
-    this.catalogText.text = `Catalog ${index + 1}/${this.catalogItems.length}: ${item.assetId}\n${prompt}\nSource: ${source}`;
+    this.catalogText.text = confirming ? `Permanently delete ${item.assetId} from the catalog?`
+      : `Catalog ${index + 1}/${this.catalogItems.length}: ${item.assetId}\n${prompt}\nSource: ${source}`;
   }
 
   refreshWorkspaceStatusText() {
@@ -4473,6 +4649,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (!this.workspaceCatalogText) {
       return;
     }
+
+    const confirming = this.isConfirmingLegacyRemoval('workspace');
+    if (this.legacyRemovalConfirmation?.kind === 'workspace' && !confirming) {
+      this.legacyRemovalConfirmation = null;
+      this.confirmationRevision += 1;
+    }
+    if (this.workspaceCatalogLoadButton) this.workspaceCatalogLoadButton.text = confirming ? 'Confirm delete' : 'Load WS';
+    if (this.workspaceCatalogDeleteButton) this.workspaceCatalogDeleteButton.text = confirming ? 'Cancel' : 'Delete WS';
 
     if (!this.workspaceCatalogItems.length) {
       this.workspaceCatalogText.text = 'Workspace catalog: no saved workspaces found. Press Refresh WS.';
@@ -4495,7 +4679,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
           minute: '2-digit',
         })
       : 'unknown time';
-    this.workspaceCatalogText.text = `WS ${index + 1}/${this.workspaceCatalogItems.length}: ${item.workspaceId}\n${prompt}\nAssets: ${assetCount} | Saved: ${savedAt}`;
+    this.workspaceCatalogText.text = confirming ? `Delete saved workspace ${item.workspaceId}?`
+      : `WS ${index + 1}/${this.workspaceCatalogItems.length}: ${item.workspaceId}\n${prompt}\nAssets: ${assetCount} | Saved: ${savedAt}`;
     this.refreshWorkspaceStatusText();
   }
 
@@ -5325,6 +5510,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   restoreUiAfterXrSessionChange(statusText = null) {
+    this.assetToolbox?.invalidatePendingPresses();
+    if (this.debugResetConfirmationAssetId) this.cancelDebugSegmentationReset();
+    if (this.legacyRemovalConfirmation) this.cancelLegacyRemoval();
     this.assetToolbox?.interactingSources.clear();
     this.toolboxPlacement.update(this.activeAssetId, null);
     this.assetChooser?.close();

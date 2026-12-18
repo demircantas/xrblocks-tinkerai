@@ -7,6 +7,7 @@ vi.mock('xrblocks', () => ({
 }));
 
 import {MeshSelectionController} from '../../../samples/sam3d_workspace/MeshSelectionController.js';
+import {WorkspaceSegmentationHistory} from '../../../samples/sam3d_workspace/WorkspaceSegmentationHistory.js';
 import {WorkspaceTwoHandScaleController} from '../../../samples/sam3d_workspace/WorkspaceTwoHandScaleController.js';
 
 describe('SAM3D workspace asset selection restoration', () => {
@@ -15,6 +16,94 @@ describe('SAM3D workspace asset selection restoration', () => {
   afterEach(() => {
     controller?.dispose();
     vi.restoreAllMocks();
+  });
+
+  it('records completed strokes per asset and restores masks through the change callback', () => {
+    const root = new THREE.Group();
+    const modelA = new THREE.Mesh(new THREE.BoxGeometry());
+    const modelB = new THREE.Mesh(new THREE.BoxGeometry());
+    root.add(modelA, modelB);
+    const history = new WorkspaceSegmentationHistory();
+    const records = new Map<string, Array<{nodePath: string; vertexIndices: number[]}>>();
+    controller = new MeshSelectionController({
+      sceneRoot: root,
+      segmentationHistory: history,
+      onSelectionChanged: ({assetId, selections}: {assetId: string; selections: Array<{nodePath: string; vertexIndices: number[]}>}) => {
+        records.set(assetId, selections);
+      },
+    });
+    const brush = controller;
+    vi.spyOn(brush, 'sampleDrawFromSource').mockImplementation(() => {});
+    const source = new THREE.Group();
+    const event = {source: {controller: source}, reason: 'released'};
+    const stroke = (mesh: THREE.Mesh, mode: 'keep' | 'discard') => {
+      brush.setPaintMode(mode);
+      brush.onSelectStart(event);
+      brush.strokeWorldPoints = [mesh.localToWorld(new THREE.Vector3(0.5, 0.5, 0.5))];
+      brush.onSelectEnd(event);
+    };
+    brush.attach({assetId: 'a', model: modelA});
+    brush.setDrawMode(true);
+    stroke(modelA, 'discard');
+    const editedA = structuredClone(records.get('a'));
+    expect(history.getStatus('a').undoCount).toBe(1);
+    brush.attach({assetId: 'b', model: modelB});
+    brush.setDrawMode(true);
+    stroke(modelB, 'discard');
+    const editedB = structuredClone(records.get('b'));
+    brush.attach({assetId: 'a', model: modelA, selections: editedA});
+    brush.setDrawMode(true);
+    expect(brush.moveSegmentationHistory('undo')).toBe(true);
+    expect(records.get('a')).toEqual([]);
+    expect(records.get('b')).toEqual(editedB);
+    expect(brush.moveSegmentationHistory('redo')).toBe(true);
+    expect(records.get('a')).toEqual(editedA);
+    expect(history.getStatus('b').undoCount).toBe(1);
+  });
+
+  it('ignores cancelled and unchanged strokes and makes reset undoable', () => {
+    const root = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry());
+    root.add(mesh);
+    const history = new WorkspaceSegmentationHistory();
+    const changed = vi.fn();
+    controller = new MeshSelectionController({sceneRoot: root, segmentationHistory: history, onSelectionChanged: changed});
+    const brush = controller;
+    brush.attach({assetId: 'a', model: mesh});
+    brush.setDrawMode(true);
+    vi.spyOn(brush, 'sampleDrawFromSource').mockImplementation(() => {});
+    const source = new THREE.Group();
+    const event = {source: {controller: source}, reason: 'released'};
+    const point = mesh.localToWorld(new THREE.Vector3(0.5, 0.5, 0.5));
+    const stroke = (mode: 'keep' | 'discard', reason = 'released') => {
+      brush.setPaintMode(mode);
+      brush.onSelectStart(event);
+      brush.strokeWorldPoints = [point];
+      brush.onSelectEnd({...event, reason});
+    };
+    stroke('keep');
+    stroke('discard', 'cancelled');
+    expect(history.getStatus('a').canUndo).toBe(false);
+    expect(changed).not.toHaveBeenCalled();
+    stroke('discard');
+    const edited = brush.exportSelections();
+    stroke('discard');
+    expect(history.getStatus('a').undoCount).toBe(1);
+    expect(brush.clearSelection()).toBe(true);
+    expect(brush.exportSelections()).toEqual([]);
+    expect(brush.clearSelection()).toBe(false);
+    expect(brush.moveSegmentationHistory('undo')).toBe(true);
+    expect(brush.exportSelections()).toEqual(edited);
+    expect(brush.moveSegmentationHistory('redo')).toBe(true);
+    expect(brush.exportSelections()).toEqual([]);
+    expect(brush.moveSegmentationHistory('undo')).toBe(true);
+    stroke('keep');
+    expect(history.getStatus('a').canRedo).toBe(false);
+    expect(brush.exportSelections()).toEqual([]);
+    expect(brush.moveSegmentationHistory('undo')).toBe(true);
+    expect(brush.exportSelections()).toEqual(edited);
+    expect(brush.moveSegmentationHistory('redo')).toBe(true);
+    expect(brush.exportSelections()).toEqual([]);
   });
 
   it('previews and stamps at the tracked fingertip, then discards a stroke if the tip is lost', () => {

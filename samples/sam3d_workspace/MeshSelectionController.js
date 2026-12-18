@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
 import {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
+import {SegmentationDeltaBuilder} from './WorkspaceSegmentationHistory.js';
 
 const DEFAULT_PROXIMITY = 0.03;
 export const DEFAULT_BRUSH_RADIUS = 0.08;
@@ -61,11 +62,13 @@ export class MeshSelectionController {
   constructor({
     sceneRoot,
     getHandBrushPoint = () => null,
+    segmentationHistory = null,
     onSelectionChanged = () => {},
     onStatus = () => {},
   }) {
     this.sceneRoot = sceneRoot;
     this.getHandBrushPoint = getHandBrushPoint;
+    this.segmentationHistory = segmentationHistory;
     this.onSelectionChanged = onSelectionChanged;
     this.onStatus = onStatus;
 
@@ -92,7 +95,6 @@ export class MeshSelectionController {
     this.isPinching = false;
     this.activePinchSource = null;
     this.activePinchInputSource = null;
-    this.selectionDirty = false;
     this.implicitKeepAll = true;
     this.totalVertexCount = 0;
     this.selectedVertexCount = 0;
@@ -160,7 +162,6 @@ export class MeshSelectionController {
     this.isPinching = false;
     this.activePinchSource = null;
     this.activePinchInputSource = null;
-    this.selectionDirty = false;
     this.implicitKeepAll = true;
     this.totalVertexCount = 0;
     this.selectedVertexCount = 0;
@@ -312,15 +313,64 @@ export class MeshSelectionController {
   }
 
   clearSelection() {
+    this.cancelStroke();
+    const delta = this.segmentationHistory && this.activeAssetId
+      ? new SegmentationDeltaBuilder(true) : null;
+    let changed = false;
     for (const meta of this.meshMetaByNodePath.values()) {
+      if (!this.implicitKeepAll) {
+        delta?.beginNode(meta.nodePath, meta.vertexCount);
+        for (let i = 0; i < meta.vertexCount; i++) {
+          if (!meta.selectionMask[i]) {
+            delta?.addVertex(i);
+            changed = true;
+          }
+        }
+      }
       meta.selectionMask.fill(false);
       meta.selectedCount = 0;
     }
     this.implicitKeepAll = true;
     this.selectedVertexCount = this.totalVertexCount;
     this.clearSculptMesh();
-    this.selectionDirty = false;
-    this.emitSelectionChanged();
+    if (changed) {
+      if (delta) this.segmentationHistory.record(this.activeAssetId, delta.finish());
+      this.emitSelectionChanged();
+    }
+    return changed;
+  }
+
+  /** Apply a committed stroke or reset to the active source masks. */
+  moveSegmentationHistory(direction) {
+    if (!this.segmentationHistory || !this.activeAssetId || this.isPinching ||
+        (direction !== 'undo' && direction !== 'redo')) return false;
+    const moved = this.segmentationHistory[direction](this.activeAssetId, (delta, operation) => {
+      // The implicit keep-all state has no materialized membership bits.
+      this.ensureExplicitKeepMask();
+      const changes = delta.apply(operation, (path) =>
+        this.meshMetaByNodePath.get(path)?.selectionMask);
+      for (const {path, countChange} of changes) {
+        this.meshMetaByNodePath.get(path).selectedCount += countChange;
+      }
+      this.finalizeSelectionCounts();
+    });
+    if (moved) {
+      this.emitSelectionChanged();
+    }
+    return moved;
+  }
+
+  finalizeSelectionCounts() {
+    this.selectedVertexCount = [...this.meshMetaByNodePath.values()].reduce(
+      (sum, meta) => sum + meta.selectedCount, 0
+    );
+    if (this.selectedVertexCount >= this.totalVertexCount) {
+      this.implicitKeepAll = true;
+      for (const meta of this.meshMetaByNodePath.values()) {
+        meta.selectionMask.fill(false);
+        meta.selectedCount = 0;
+      }
+    }
   }
 
   applySelections(selections = [], {emit = true} = {}) {
@@ -349,13 +399,7 @@ export class MeshSelectionController {
       }
     }
 
-    this.selectedVertexCount = [...this.meshMetaByNodePath.values()].reduce(
-      (sum, meta) => sum + meta.selectedCount,
-      0
-    );
-    if (this.selectedVertexCount >= this.totalVertexCount) {
-      this.implicitKeepAll = true;
-    }
+    this.finalizeSelectionCounts();
     if (emit) this.emitSelectionChanged();
   }
 
@@ -747,7 +791,7 @@ export class MeshSelectionController {
     }
   }
 
-  applyStrokeToSelection() {
+  applyStrokeToSelection(delta = null) {
     if (!this.strokeWorldPoints.length) {
       return false;
     }
@@ -768,6 +812,7 @@ export class MeshSelectionController {
       mesh.updateWorldMatrix(true, false);
       const determinant = mesh.matrixWorld.determinant();
       if (!Number.isFinite(determinant) || determinant === 0) continue;
+      delta?.beginNode(meta.nodePath, meta.vertexCount);
       const inverse = this._meshInverse.copy(mesh.matrixWorld).invert();
       const bounds = this._strokeBounds.makeEmpty();
       for (const point of this.strokeWorldPoints) {
@@ -797,30 +842,19 @@ export class MeshSelectionController {
           if (!this.implicitKeepAll && !meta.selectionMask[i]) {
             meta.selectionMask[i] = true;
             meta.selectedCount += 1;
+            delta?.addVertex(i);
             changed += 1;
           }
         } else if (meta.selectionMask[i]) {
           meta.selectionMask[i] = false;
           meta.selectedCount -= 1;
+          delta?.addVertex(i);
           changed += 1;
         }
       }
     }
 
-    this.selectedVertexCount = this.implicitKeepAll
-      ? this.totalVertexCount
-      : [...this.meshMetaByNodePath.values()].reduce(
-          (sum, meta) => sum + meta.selectedCount,
-          0
-        );
-
-    if (!this.implicitKeepAll && this.selectedVertexCount >= this.totalVertexCount) {
-      this.implicitKeepAll = true;
-      for (const meta of this.meshMetaByNodePath.values()) {
-        meta.selectionMask.fill(false);
-        meta.selectedCount = 0;
-      }
-    }
+    if (!this.implicitKeepAll) this.finalizeSelectionCounts();
 
     return changed > 0;
   }
@@ -1059,7 +1093,10 @@ export class MeshSelectionController {
       this.activePinchInputSource = null;
       this.filteredStrokePoint = null;
 
-      const didChange = this.applyStrokeToSelection();
+      const delta = this.segmentationHistory && this.activeAssetId
+        ? new SegmentationDeltaBuilder(this.paintMode === 'keep') : null;
+      const didChange = this.applyStrokeToSelection(delta);
+      if (didChange && delta) this.segmentationHistory.record(this.activeAssetId, delta.finish());
       this.clearSculptMesh();
 
       this.onStatus(
@@ -1068,7 +1105,6 @@ export class MeshSelectionController {
           : `Discard stroke applied. ${this.selectedVertexCount} vertices currently kept.`
       );
       if (didChange) {
-        this.selectionDirty = false;
         this.emitSelectionChanged();
       }
     }
