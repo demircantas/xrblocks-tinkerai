@@ -93,8 +93,10 @@ export class WorkspaceImage extends xb.UIImage {
         alignSelf: 'center',
       },
     });
+    this._workspaceSrc = options.src || '';
   }
 
+  get source() { return this._workspaceSrc || ''; }
   get src() { return this._workspaceSrc || EMPTY_IMAGE; }
   set src(src) {
     this._workspaceSrc = src || '';

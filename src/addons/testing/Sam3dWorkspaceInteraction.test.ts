@@ -1,13 +1,15 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import * as THREE from 'three';
 import {acceleratedRaycast, MeshBVH} from 'three-mesh-bvh';
-import {core} from 'xrblocks';
+import {core, ModelViewer} from 'xrblocks';
 
 const inputControllers = vi.hoisted(() => [] as THREE.Group[]);
 
 vi.mock('xrblocks', async () => ({
   core: {
     camera: new THREE.PerspectiveCamera(),
+    deviceCamera: null,
+    screenshotSynthesizer: {getScreenshot: vi.fn()},
     input: {controllers: inputControllers},
     renderer: {
       xr: {
@@ -21,9 +23,10 @@ vi.mock('xrblocks', async () => ({
   user: {controllers: [], height: 1.6},
   Script: THREE.Group,
   UIText: (await import('../../ui/components/UIText.js')).UIText,
+  UITextInput: (await import('../../ui/components/UITextInput.js')).UITextInput,
   UIButton: (await import('../../ui/components/UIButton.js')).UIButton,
   UISlider: (await import('../../ui/components/UISlider.js')).UISlider,
-  UIImage: THREE.Group,
+  UIImage: (await import('../../ui/components/UIImage.js')).UIImage,
   UIPanel: (await import('../../ui/components/UIPanel.js')).UIPanel,
   UICard: (await import('../../ui/components/UICard.js')).UICard,
   ModelViewer: class extends THREE.Group {
@@ -41,7 +44,8 @@ vi.mock('xrblocks', async () => ({
   getUrlParamBool: (_name: string, fallback: boolean) => fallback,
   getUrlParamFloat: (_name: string, fallback: number) => fallback,
 }));
-vi.mock('xrblocks/addons/virtualkeyboard/Keyboard.js', () => ({Keyboard: THREE.Group}));
+vi.mock('xrblocks/addons/virtualkeyboard/Keyboard.js', () =>
+  import('../../addons/virtualkeyboard/Keyboard.js'));
 
 import {UICard} from '../../ui/components/UICard.js';
 import {createUIBackend} from '../../ui/internal/UIKitBackend.js';
@@ -68,6 +72,632 @@ import {
   applyAuthoredAssetTransform,
   readAuthoredAssetTransform,
 } from '../../../samples/sam3d_workspace/AssetTransformState.js';
+
+describe('workspace generation request integration', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function generationScene() {
+    const scene = new Sam3dWorkspaceScene();
+    scene.currentPrompt = 'a mug';
+    scene.lastScreenshotDataUrl = 'data:image/png;base64,first';
+    vi.spyOn(scene, 'setStatus').mockImplementation(() => {});
+    const polling = vi.spyOn(scene, 'startPollingJob').mockImplementation(() => {});
+    return {scene, polling};
+  }
+
+  it('submits once and retains edits made while submission is pending', async () => {
+    const {scene, polling} = generationScene();
+    const pending = Promise.withResolvers<{jobId: string}>();
+    const submit = vi.spyOn(scene.apiClient, 'createGenerationJob').mockReturnValue(pending.promise);
+    const first = scene.generateAsset();
+    await scene.generateAsset();
+    scene.currentPrompt = 'a lamp';
+    pending.resolve({jobId: 'job-1'});
+    await first;
+    expect(submit).toHaveBeenCalledOnce();
+    expect(submit).toHaveBeenCalledWith({
+      sessionId: scene.sessionId, prompt: 'a mug', image: 'data:image/png;base64,first',
+    });
+    expect(polling).toHaveBeenCalledOnce();
+    expect(scene.generationRequests.phase).toBe('waiting');
+    expect(scene.currentPrompt).toBe('a lamp');
+  });
+
+  it('ignores a submission that resolves after workspace invalidation', async () => {
+    const {scene, polling} = generationScene();
+    const pending = Promise.withResolvers<{jobId: string}>();
+    vi.spyOn(scene.apiClient, 'createGenerationJob').mockReturnValue(pending.promise);
+    const submitting = scene.generateAsset();
+    scene.invalidateGenerationRequest();
+    pending.resolve({jobId: 'old-job'});
+    await submitting;
+    expect(polling).not.toHaveBeenCalled();
+    expect(scene.generationRequests.phase).toBe('ready');
+  });
+
+  it('releases the submission lock on failure and keeps the draft', async () => {
+    const {scene, polling} = generationScene();
+    vi.spyOn(scene.apiClient, 'createGenerationJob').mockRejectedValueOnce(new Error('offline'));
+    await scene.generateAsset();
+    expect(polling).not.toHaveBeenCalled();
+    expect(scene.generationRequests.request).toMatchObject({phase: 'failed', failureStage: 'submitting'});
+    expect(scene.currentPrompt).toBe('a mug');
+    expect(scene.generationRequests.canSubmit).toBe(true);
+  });
+
+  it('shows queued and running states, stops only frontend waiting, and ignores an old poll after resuming', async () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.createWorkspaceUI();
+    scene.setDebugPanelVisibility(false);
+    scene.currentPrompt = 'a mug';
+    scene.lastScreenshotDataUrl = 'image';
+    vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+    const submit = vi.spyOn(scene.apiClient, 'createGenerationJob').mockResolvedValue({jobId: 'job-1'});
+    vi.spyOn(scene.apiClient, 'listJobs').mockResolvedValue({items: []});
+    const pending = Promise.withResolvers<any>();
+    const getJob = vi.spyOn(scene.apiClient, 'getJob').mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({status: 'completed', asset: {assetId: 'new', glbUrl: 'new.glb'}});
+    const load = vi.spyOn(scene, 'loadGeneratedAsset').mockResolvedValue(new THREE.Group());
+    await scene.generateAsset();
+    expect(scene.userFlowGenerationStatusText.text).toContain('queued');
+    expect(scene.userFlowButtons[6].text).toBe('Stop waiting');
+    const oldPoll = scene.pollTrackedJobs();
+    await vi.waitFor(() => expect(getJob).toHaveBeenCalledOnce());
+    await scene.handleGenerationAction();
+    expect(scene.userFlowGenerationStatusText.text).toContain('backend job may still run');
+    expect(scene.generationRequests.canSubmit).toBe(true);
+    expect(scene.activeJobs.size).toBe(0);
+    await scene.handleGenerationAction();
+    pending.resolve({status: 'completed', asset: {assetId: 'stale', glbUrl: 'stale.glb'}});
+    await oldPoll;
+    expect(load).not.toHaveBeenCalled();
+    expect(scene.generationRequests.phase).toBe('waiting');
+    await scene.pollTrackedJobs();
+    expect(load).toHaveBeenCalledOnce();
+    expect(load).toHaveBeenCalledWith(expect.objectContaining({assetId: 'new'}), 'Generated',
+      expect.objectContaining({preserveSelection: true, quiet: true, requestPrompt: 'a mug'}));
+    await vi.waitFor(() => expect(scene.generationRequests.phase).toBe('complete'));
+    expect(scene.userFlowGenerationStatusText.text).toContain('Asset added');
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
+  it('resumes a failed poll and retries loading the same result without another submission', async () => {
+    const {scene} = generationScene();
+    vi.mocked(scene.startPollingJob).mockRestore();
+    vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+    const submit = vi.spyOn(scene.apiClient, 'createGenerationJob').mockResolvedValue({jobId: 'job-1'});
+    vi.spyOn(scene.apiClient, 'listJobs').mockResolvedValue({items: []});
+    vi.spyOn(scene.apiClient, 'getJob').mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({status: 'running', progress: 0.5})
+      .mockResolvedValueOnce({status: 'completed', asset: {assetId: 'new', glbUrl: 'new.glb'}});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const load = vi.spyOn(scene, 'loadGeneratedAsset').mockRejectedValueOnce(new Error('model offline'))
+      .mockResolvedValueOnce(new THREE.Group());
+    await scene.generateAsset();
+    await scene.pollTrackedJobs();
+    expect(scene.generationRequests.request).toMatchObject({phase: 'failed', failureStage: 'polling'});
+    expect(scene.getGenerationFeedback().action).toBe('Resume waiting');
+    await scene.handleGenerationAction();
+    await scene.pollTrackedJobs();
+    expect(scene.getGenerationFeedback().text).toContain('Generating asset');
+    expect(scene.getGenerationFeedback().text).not.toContain('%');
+    await scene.pollTrackedJobs();
+    expect(scene.getGenerationFeedback().action).toBe('Retry loading');
+    await scene.handleGenerationAction();
+    await vi.waitFor(() => expect(scene.generationRequests.phase).toBe('complete'));
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
+  it('retries the submitted request only while the reviewed draft still matches', async () => {
+    const {scene} = generationScene();
+    const submit = vi.spyOn(scene.apiClient, 'createGenerationJob')
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({jobId: 'job-2'});
+    await scene.generateAsset();
+    expect(scene.getGenerationFeedback().action).toBe('Retry request');
+    scene.currentPrompt = 'a lamp';
+    expect(scene.getGenerationFeedback().action).toBe('');
+    await scene.handleGenerationAction();
+    expect(submit).toHaveBeenCalledOnce();
+    scene.currentPrompt = 'a mug';
+    await scene.handleGenerationAction();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit.mock.calls[1][0]).toEqual(submit.mock.calls[0][0]);
+    expect(scene.generationRequests.phase).toBe('waiting');
+  });
+
+  it('runs the existing mock generation through completion', async () => {
+    vi.useFakeTimers();
+    try {
+      const scene = new Sam3dWorkspaceScene();
+      scene.currentPrompt = 'a mug';
+      scene.lastScreenshotDataUrl = 'image';
+      scene.apiClient.useBackend = false;
+      scene.apiClient.mockDelayMs = 40;
+      vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+      const load = vi.spyOn(scene, 'loadGeneratedAsset').mockResolvedValue(new THREE.Group());
+      await scene.generateAsset();
+      expect(scene.generationRequests.phase).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(50);
+      await scene.pollTrackedJobs();
+      expect(scene.generationRequests.phase).toBe('complete');
+      expect(load).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('treats an invalid job response as a recoverable polling failure', async () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.currentPrompt = 'a mug';
+    scene.lastScreenshotDataUrl = 'image';
+    vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+    vi.spyOn(scene.apiClient, 'createGenerationJob').mockResolvedValue({jobId: 'job-1'});
+    vi.spyOn(scene.apiClient, 'listJobs').mockResolvedValue({items: []});
+    vi.spyOn(scene.apiClient, 'getJob').mockResolvedValue({error: 'unavailable'});
+    await scene.generateAsset();
+    await scene.pollTrackedJobs();
+    expect(scene.generationRequests.request).toMatchObject({phase: 'failed', failureStage: 'polling'});
+    expect(scene.getGenerationFeedback().action).toBe('Resume waiting');
+  });
+
+  it('recovers when a generation status lookup never responds', async () => {
+    vi.useFakeTimers();
+    try {
+      const scene = new Sam3dWorkspaceScene();
+      scene.currentPrompt = 'a mug';
+      scene.lastScreenshotDataUrl = 'image';
+      vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+      vi.spyOn(scene.apiClient, 'createGenerationJob').mockResolvedValue({jobId: 'job-1'});
+      vi.spyOn(scene.apiClient, 'listJobs').mockResolvedValue({items: []});
+      vi.spyOn(scene.apiClient, 'getJob').mockReturnValue(new Promise(() => {}));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await scene.generateAsset();
+      const polling = scene.pollTrackedJobs();
+      await vi.advanceTimersByTimeAsync(15000);
+      await polling;
+      expect(scene.generationRequests.request).toMatchObject({phase: 'failed', failureStage: 'polling'});
+      expect(scene.activeJobs.size).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('continues polling other jobs while a generated model loads', async () => {
+    const {scene} = generationScene();
+    vi.mocked(scene.startPollingJob).mockRestore();
+    vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+    vi.spyOn(scene.apiClient, 'createGenerationJob').mockResolvedValue({jobId: 'generation'});
+    vi.spyOn(scene.apiClient, 'listJobs').mockResolvedValue({items: []});
+    vi.spyOn(scene.apiClient, 'getJob').mockImplementation(async (id) => id === 'generation'
+      ? {status: 'completed', asset: {assetId: 'new', glbUrl: 'new.glb'}} : {status: 'completed'});
+    const loading = Promise.withResolvers<THREE.Group>();
+    vi.spyOn(scene, 'loadGeneratedAsset').mockReturnValue(loading.promise);
+    const otherDone = vi.fn();
+    await scene.generateAsset();
+    scene.startPollingJob('other', {onCompleted: otherDone});
+    await scene.pollTrackedJobs();
+    expect(scene.generationRequests.phase).toBe('loading');
+    expect(otherDone).toHaveBeenCalledOnce();
+    loading.resolve(new THREE.Group());
+    await vi.waitFor(() => expect(scene.generationRequests.phase).toBe('complete'));
+  });
+
+  it('discards a pending model when its request becomes stale', async () => {
+    const {scene} = generationScene();
+    const pending = Promise.withResolvers<void>();
+    const load = vi.spyOn(ModelViewer.prototype, 'load').mockReturnValueOnce(pending.promise);
+    let current = true;
+    try {
+      const loading = scene.instantiateAssetRecord(
+        {assetId: 'late', glbUrl: 'late.glb'}, {isCurrent: () => current}
+      );
+      current = false;
+      pending.resolve();
+      expect(await loading).toBeNull();
+      expect(scene.assetInstances.has('late')).toBe(false);
+      expect(scene.children.some(child => child.userData.assetId === 'late')).toBe(false);
+    } finally { load.mockRestore(); }
+  });
+
+  it('keeps the edited draft when a generated asset arrives', async () => {
+    const {scene} = makeInteractionScene();
+    scene.currentPrompt = 'a new draft';
+    scene.lastScreenshotDataUrl = 'new image';
+    scene.workspaceState.prompt = scene.currentPrompt;
+    await scene.loadGeneratedAsset(
+      {assetId: 'new', glbUrl: 'new.glb'}, 'Generated',
+      {preserveDraft: true, requestPrompt: 'the submitted prompt', requestImage: 'submitted image'}
+    );
+    expect(scene.currentPrompt).toBe('a new draft');
+    expect(scene.workspaceState.prompt).toBe('a new draft');
+    expect(scene.getAssetRecord('new').prompt).toBe('the submitted prompt');
+    expect(scene.getAssetRecord('new').thumbnailUrl).toBe('submitted image');
+  });
+
+  it('allows editing modes while waiting and adds the result without changing selection or cancelling interaction', async () => {
+    const {scene} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    scene.currentPrompt = 'a lamp';
+    scene.lastScreenshotDataUrl = 'image';
+    vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+    vi.spyOn(scene, 'saveUserFlowWorkspaceOverwrite').mockResolvedValue({});
+    vi.spyOn(scene.apiClient, 'createGenerationJob').mockResolvedValue({jobId: 'job-1'});
+    vi.spyOn(scene.apiClient, 'listJobs').mockResolvedValue({items: []});
+    vi.spyOn(scene.apiClient, 'getJob').mockResolvedValue({status: 'completed', asset: {assetId: 'new', glbUrl: 'new.glb'}});
+    await scene.generateAsset();
+    await scene.switchWorkspaceMode('segment');
+    expect(scene.userFlowMode).toBe('segment');
+    scene.isSelectionMode = true;
+    scene.selectionController.setDrawMode(true);
+    const cancelStroke = vi.spyOn(scene.selectionController, 'cancelStroke');
+    const select = vi.spyOn(scene, 'setActiveAsset');
+    const policy = vi.spyOn(scene, 'applyWorkspaceInteractionPolicy');
+    await scene.pollTrackedJobs();
+    await vi.waitFor(() => expect(scene.generationRequests.phase).toBe('complete'));
+    expect(scene.generationNoticeUnread).toBe(true);
+    expect(scene.userFlowMode).toBe('segment');
+    expect(scene.activeAssetId).toBe('mug');
+    expect(scene.isSelectionMode).toBe(true);
+    expect(scene.getAssetRoot('new')).toBeTruthy();
+    expect(select).not.toHaveBeenCalled();
+    expect(cancelStroke).not.toHaveBeenCalled();
+    expect(policy).not.toHaveBeenCalled();
+    scene.selectionController.dispose();
+  });
+});
+
+describe('workspace capture and review', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function captureScene() {
+    const scene = new Sam3dWorkspaceScene();
+    scene.currentPrompt = 'a mug';
+    vi.spyOn(scene, 'setStatus').mockImplementation(() => {});
+    vi.spyOn(scene, 'updateUserFlowUi').mockImplementation(() => {});
+    vi.spyOn(scene, 'showUserFlowCapturePreview').mockImplementation(() => {});
+    return scene;
+  }
+
+  it('exposes the prompt editor from the normal Generate panel', () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.createWorkspaceUI();
+    scene.createPromptKeyboard();
+    scene.setDebugPanelVisibility(false);
+    scene.updateUserFlowUi();
+    const edit = scene.userFlowButtons[5];
+    expect(scene.userFlowPanel.visible).toBe(true);
+    expect(edit.text).toBe('Edit prompt');
+    expect(edit.visible).toBe(true);
+    expect(scene.userFlowButtonRows[2].style.display).toBe('flex');
+    expect(scene.userFlowButtons[1].visible).toBe(false);
+    edit.onClick();
+    expect(scene.isPromptEditorOpen).toBe(true);
+    expect(scene.promptKeyboardCard.visible).toBe(true);
+    expect(scene.promptKeyboard.open).toBe(true);
+    expect(scene.promptKeyboard.input).toBeUndefined();
+    expect(scene.promptEditorText.text).toContain(scene.currentPrompt);
+    expect(scene.promptKeyboardCard.position.z).toBeLessThan(0);
+    expect(scene.promptKeyboardCard.position.y).toBeLessThan(scene.userFlowPanel.position.y);
+    scene.hidePromptEditor();
+  });
+
+  it('edits, clears, cancels and confirms text without generating', () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.currentPrompt = 'a blue mug';
+    scene.createWorkspaceUI();
+    scene.createPromptKeyboard();
+    scene.setDebugPanelVisibility(false);
+    scene.updateUserFlowUi();
+    const generate = vi.spyOn(scene, 'generateAsset');
+    scene.togglePromptEditor();
+    expect(scene.promptKeyboard.input).toBeUndefined();
+    scene.promptKeyboard.pressKey('x');
+    scene.hidePromptEditor('Cancelled');
+    expect(scene.currentPrompt).toBe('a blue mug');
+    scene.togglePromptEditor();
+    expect(scene.promptKeyboard.open).toBe(true);
+    scene.movePromptEditorCursor(-1);
+    scene.promptKeyboard.pressKey('x');
+    expect(scene.promptEditDraft).toBe('a blue muxg');
+    scene.promptKeyboard.pressKey('Backspace');
+    scene.promptKeyboard.pressKey('Enter');
+    expect(scene.promptEditDraft).toBe('a blue mu\ng');
+    scene.promptEditSelectAll = true;
+    scene.replacePromptEditorSelection('');
+    scene.finishPromptEditing();
+    expect(scene.currentPrompt).toBe('');
+    expect(scene.isPromptEditorOpen).toBe(false);
+    expect(scene.userFlowGenerateButton.disabled).toBe(true);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('edits with hardware keys without focusing a native field', () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.createWorkspaceUI();
+    scene.createPromptKeyboard();
+    scene.togglePromptEditor();
+    try {
+      window.dispatchEvent(new KeyboardEvent('keydown', {key: 'a', ctrlKey: true, cancelable: true}));
+      window.dispatchEvent(new KeyboardEvent('keydown', {key: '🙂', cancelable: true}));
+      window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', cancelable: true}));
+      window.dispatchEvent(new KeyboardEvent('keydown', {key: 'x', cancelable: true}));
+      expect(scene.promptEditDraft).toBe('x🙂');
+      expect(scene.promptKeyboard.input).toBeUndefined();
+      scene.finishPromptEditing();
+      expect(scene.currentPrompt).toBe('x🙂');
+    } finally {
+      if (scene.isPromptEditorOpen) scene.hidePromptEditor();
+    }
+  });
+
+  it('updates the preview on retake and after a direct preview reset', async () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.createWorkspaceUI();
+    scene.setDebugPanelVisibility(false);
+    const camera = vi.spyOn(scene, 'getDeviceCameraSnapshotWithRetry')
+      .mockResolvedValueOnce('first image').mockResolvedValueOnce('second image')
+      .mockResolvedValueOnce('second image');
+    await scene.captureScreenshot('camera');
+    expect(scene.userFlowPreviewImage.source).toBe('first image');
+    await scene.userFlowButtons[0].onTriggered();
+    expect(scene.userFlowPreviewImage.source).toBe('second image');
+    scene.userFlowPreviewImage.load('');
+    await scene.userFlowButtons[0].onTriggered();
+    expect(scene.userFlowPreviewImage.source).toBe('second image');
+    expect(scene.lastScreenshotDataUrl).toBe('second image');
+    expect(camera).toHaveBeenCalledTimes(3);
+  });
+
+  it('retakes the displayed scene capture using the scene source', async () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.createWorkspaceUI();
+    scene.setDebugPanelVisibility(false);
+    const capture = vi.spyOn(core.screenshotSynthesizer, 'getScreenshot')
+      .mockResolvedValueOnce('first scene').mockResolvedValueOnce('second scene');
+    await scene.captureScreenshot('scene');
+    await scene.userFlowButtons[0].onTriggered();
+    expect(capture).toHaveBeenCalledTimes(2);
+    expect(scene.userFlowPreviewImage.source).toBe('second scene');
+    expect(scene.captureState.source).toBe('scene');
+  });
+
+  it('keeps speech available when the keyboard is the preferred input', () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.keyboardPromptInputEnabled = true;
+    scene.createWorkspaceUI();
+    scene.setDebugPanelVisibility(false);
+    scene.updateUserFlowUi();
+    const speak = vi.spyOn(scene, 'togglePromptRecording').mockImplementation(() => {});
+    expect(scene.userFlowButtons[4].text).toBe('Type prompt');
+    expect(scene.userFlowButtons[5].text).toBe('Speak');
+    scene.userFlowButtons[5].onTriggered();
+    expect(speak).toHaveBeenCalledWith('prompt');
+    scene.isRecordingPrompt = true;
+    scene.updateUserFlowUi();
+    expect(scene.userFlowButtons[4].disabled).toBe(true);
+    expect(scene.userFlowButtons[5].text).toBe('Stop listening');
+  });
+
+  it('commits only the final speech transcript to the workspace draft', () => {
+    const scene = new Sam3dWorkspaceScene();
+    const recognizer = Object.assign(new THREE.EventDispatcher(), {
+      recognition: {}, isListening: false,
+      start() { this.isListening = true; }, stop() {},
+    });
+    const previousSound = core.sound;
+    Object.assign(core, {sound: {speechRecognizer: recognizer}});
+    try {
+      scene.bindSpeechRecognizer();
+      scene.togglePromptRecording();
+      recognizer.dispatchEvent({type: 'start'});
+      recognizer.dispatchEvent({type: 'result', transcript: 'blue', isFinal: false});
+      expect(scene.currentPrompt).toBe('');
+      expect(scene.speechInput.interim).toBe('blue');
+      recognizer.dispatchEvent({type: 'result', transcript: 'blue mug', isFinal: true});
+      recognizer.isListening = false;
+      recognizer.dispatchEvent({type: 'end'});
+      expect(scene.currentPrompt).toBe('blue mug');
+      expect(scene.isRecordingPrompt).toBe(false);
+    } finally {
+      scene.speechInput?.dispose();
+      Object.assign(core, {sound: previousSound});
+    }
+  });
+
+  it('uses the example for generation after no speech when the prompt is empty', async () => {
+    const scene = new Sam3dWorkspaceScene();
+    const recognizer = Object.assign(new THREE.EventDispatcher(), {
+      recognition: {}, isListening: false,
+      start() { this.isListening = true; }, stop() {},
+    });
+    const previousSound = core.sound;
+    Object.assign(core, {sound: {speechRecognizer: recognizer}});
+    try {
+      scene.createWorkspaceUI();
+      scene.setDebugPanelVisibility(false);
+      scene.bindSpeechRecognizer();
+      scene.lastScreenshotDataUrl = 'reference';
+      scene.updateUserFlowUi();
+      expect(scene.currentPrompt).toBe('');
+      expect(scene.userFlowDetailText.text).toContain('Describe the object');
+      expect(scene.userFlowDetailText.text).not.toContain('coffee mug');
+      expect(scene.userFlowGenerateButton.disabled).toBe(true);
+
+      scene.togglePromptRecording();
+      recognizer.dispatchEvent({type: 'start'});
+      recognizer.isListening = false;
+      recognizer.dispatchEvent({type: 'end'});
+      expect(scene.userFlowDetailText.text).toBe('Prompt\nGenerate this coffee mug');
+      expect(scene.currentPrompt).toBe('Generate this coffee mug');
+      expect(scene.workspaceState.prompt).toBe('Generate this coffee mug');
+      expect(scene.userFlowGenerateButton.disabled).toBe(false);
+      const submit = vi.spyOn(scene.apiClient, 'createGenerationJob').mockResolvedValue({jobId: 'test-job'});
+      vi.spyOn(scene, 'startPollingJob').mockImplementation(() => {});
+      await scene.generateAsset();
+      expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+        prompt: 'Generate this coffee mug', image: 'reference',
+      }));
+
+      scene.currentPrompt = 'a blue vase';
+      scene.togglePromptRecording();
+      recognizer.dispatchEvent({type: 'start'});
+      recognizer.isListening = false;
+      recognizer.dispatchEvent({type: 'end'});
+      expect(scene.currentPrompt).toBe('a blue vase');
+      expect(scene.userFlowDetailText.text).toContain('a blue vase');
+      expect(scene.userFlowDetailText.text).not.toContain('coffee mug');
+    } finally {
+      scene.speechInput?.dispose();
+      Object.assign(core, {sound: previousSound});
+    }
+  });
+
+  it('preserves the prompt and previous image when a retake fails', async () => {
+    const scene = captureScene();
+    vi.spyOn(scene, 'getDeviceCameraSnapshotWithRetry')
+      .mockResolvedValueOnce('camera image').mockResolvedValueOnce(null);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await scene.captureScreenshot('camera');
+    expect(scene.captureState.source).toBe('device-camera');
+    await scene.captureScreenshot('camera');
+    expect(scene.lastScreenshotDataUrl).toBe('camera image');
+    expect(scene.currentPrompt).toBe('a mug');
+    expect(scene.captureState.source).toBe('device-camera');
+    expect(scene.captureState.error).toContain('Camera unavailable');
+    expect(scene.setStatus).toHaveBeenLastCalledWith(expect.stringContaining('Capture scene'));
+  });
+
+  it('ignores overlapping and obsolete captures', async () => {
+    const scene = captureScene();
+    const pending = Promise.withResolvers<string>();
+    const capture = vi.spyOn(scene, 'getDeviceCameraSnapshotWithRetry').mockReturnValue(pending.promise);
+    const first = scene.captureScreenshot('camera');
+    await scene.captureScreenshot('camera');
+    scene.lastScreenshotDataUrl = 'restored image';
+    pending.resolve('late image');
+    await first;
+    expect(capture).toHaveBeenCalledOnce();
+    expect(scene.lastScreenshotDataUrl).toBe('restored image');
+    expect(scene.captureState.source).toBe('saved');
+  });
+
+  it('captures the rendered scene with workspace panels hidden and restores them on failure', async () => {
+    const scene = captureScene();
+    const panel = scene.userFlowPanel = new THREE.Group();
+    vi.spyOn(scene, 'updateWorkspaceModeNavigation').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const capture = vi.spyOn(core.screenshotSynthesizer, 'getScreenshot').mockImplementation(async () => {
+      expect(panel.visible).toBe(false);
+      throw new Error('readback failed');
+    });
+    await scene.captureScreenshot('scene');
+    expect(capture).toHaveBeenCalledWith(false);
+    expect(panel.visible).toBe(true);
+    expect(scene.workspaceModeCaptureDepth).toBe(0);
+    expect(scene.captureState.error).toBe('readback failed');
+  });
+
+  it('uses a fresh camera snapshot and labels a subsequent scene capture', async () => {
+    const scene = captureScene();
+    const camera = {loaded: true, captureSnapshot: vi.fn().mockResolvedValue('fresh camera')};
+    const previousCamera = core.deviceCamera;
+    Object.assign(core, {deviceCamera: camera});
+    try {
+      await scene.captureScreenshot('camera');
+      expect(camera.captureSnapshot).toHaveBeenCalledWith({outputFormat: 'base64'});
+      expect(scene.lastScreenshotDataUrl).toBe('fresh camera');
+      vi.spyOn(core.screenshotSynthesizer, 'getScreenshot').mockResolvedValue('rendered image');
+      await scene.captureScreenshot('scene');
+      expect(scene.lastScreenshotDataUrl).toBe('rendered image');
+      expect(scene.captureState.source).toBe('scene');
+      expect(scene.currentPrompt).toBe('a mug');
+    } finally { Object.assign(core, {deviceCamera: previousCamera}); }
+  });
+
+  it('restores the panel and retains the previous image when scene capture times out', async () => {
+    vi.useFakeTimers();
+    const scene = captureScene();
+    const panel = scene.userFlowPanel = new THREE.Group();
+    vi.spyOn(scene, 'updateWorkspaceModeNavigation').mockImplementation(() => {});
+    vi.spyOn(core.screenshotSynthesizer, 'getScreenshot').mockReturnValue(new Promise(() => {}));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    scene.lastScreenshotDataUrl = 'previous';
+    try {
+      const capture = scene.captureScreenshot('scene');
+      expect(panel.visible).toBe(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      await capture;
+      expect(panel.visible).toBe(true);
+      expect(scene.lastScreenshotDataUrl).toBe('previous');
+      expect(scene.captureState.error).toContain('timed out');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('leaves typed and spoken prompts for explicit review', async () => {
+    const scene = captureScene();
+    const generate = vi.spyOn(scene, 'generateAsset');
+    scene.isKeyboardPromptCaptureActive = true;
+    await scene.finishKeyboardPromptEntry();
+    expect(scene.userFlowAwaitingPromptConfirmation).toBe(false);
+    await scene.handleUserFlowPromptRecordingEnded();
+    expect(scene.userFlowAwaitingPromptConfirmation).toBe(false);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reference visible and reuses its image across review updates', () => {
+    const scene = new Sam3dWorkspaceScene();
+    const row = () => ({element: {style: {display: '', flexGrow: 0}}});
+    scene.userFlowPanel = {};
+    scene.userFlowModeText = {text: ''};
+    scene.userFlowDetailText = {text: ''};
+    scene.userFlowDetailRow = row();
+    scene.userFlowStatusRow = row();
+    scene.userFlowReferenceGalleryRow = row();
+    scene.userFlowPreviewRow = row();
+    scene.userFlowPreviewImageRow = row();
+    scene.userFlowCaptureCaptionRow = row();
+    scene.userFlowCaptureCaption = {text: ''};
+    scene.userFlowPreviewPanel = {visible: false};
+    const image = {source: '', load: vi.fn((source: string) => { image.source = source; })};
+    const load = image.load;
+    scene.userFlowPreviewImage = image;
+    scene.userFlowGenerateButton = {};
+    scene.userFlowGenerateRow = {style: {}};
+    scene.userFlowComposeButton = {};
+    scene.userFlowComposeRow = {style: {}};
+    scene.userFlowButtons = Array.from({length: 10}, () => ({}));
+    scene.userFlowButtonRows = Array.from({length: 5}, () => ({style: {}}));
+    vi.spyOn(scene, 'updateWorkspaceModeNavigation').mockImplementation(() => {});
+    scene.currentPrompt = 'a mug';
+    scene.lastScreenshotDataUrl = 'image';
+    scene.captureState.source = 'device-camera';
+    scene.updateUserFlowUi();
+    expect(scene.userFlowCaptureCaption.text).toContain('Camera');
+    expect(scene.userFlowDetailText.text).toContain('a mug');
+    expect(scene.userFlowPreviewPanel.visible).toBe(true);
+    expect(scene.userFlowGenerateButton.disabled).toBe(false);
+    scene.captureState.source = 'scene';
+    scene.updateUserFlowUi();
+    expect(scene.userFlowCaptureCaption.text).toContain('Rendered scene');
+    expect(scene.userFlowButtons[1].visible).toBe(false);
+    scene.captureState.cameraUnavailable = true;
+    scene.updateUserFlowUi();
+    expect(scene.userFlowButtons[1].visible).toBe(true);
+    const pending = scene.captureState.begin()!;
+    scene.updateUserFlowUi();
+    expect(scene.userFlowGenerateButton.disabled).toBe(true);
+    scene.captureState.fail(pending, 'failed');
+    scene.hideUserFlowCapturePreview();
+    scene.updateUserFlowUi();
+    expect(scene.userFlowPreviewPanel.visible).toBe(true);
+    expect(load).toHaveBeenCalledOnce();
+    scene.userFlowMode = 'segment';
+    scene.updateUserFlowUi();
+    expect(scene.userFlowPreviewPanel.visible).toBe(false);
+    scene.userFlowMode = 'generate';
+    scene.updateUserFlowUi();
+    expect(scene.userFlowPreviewPanel.visible).toBe(true);
+    expect(load).toHaveBeenCalledOnce();
+  });
+});
 
 function makeAsset(z: number) {
   const root = new THREE.Group();

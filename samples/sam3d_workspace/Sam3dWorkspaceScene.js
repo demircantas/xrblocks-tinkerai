@@ -7,6 +7,9 @@ import {WorkspaceCard} from './WorkspaceUI.js';
 import {Sam3dApiClient} from './Sam3dApiClient.js';
 import {MeshSelectionController} from './MeshSelectionController.js';
 import {WorkspaceSegmentationHistory} from './WorkspaceSegmentationHistory.js';
+import {WorkspaceGenerationRequestState} from './WorkspaceGenerationRequestState.js';
+import {WorkspaceCaptureState} from './WorkspaceCaptureState.js';
+import {WorkspaceSpeechInput} from './WorkspaceSpeechInput.js';
 import {TransformGizmoController} from './TransformGizmoController.js';
 import {
   DEFAULT_CONE_HALF_ANGLE_DEGREES,
@@ -30,7 +33,8 @@ import {
 } from './AssetTransformState.js';
 
 const POLL_INTERVAL_MS = 1000;
-const DEFAULT_PROMPT = 'Generate this coffee mug';
+const GENERATION_POLL_TIMEOUT_MS = 15000;
+const EXAMPLE_PROMPT = 'Generate this coffee mug';
 const OVERLAY_ON_CAMERA = xb.getUrlParamBool('overlayOnCamera', false);
 const DEBUG_UI = xb.getUrlParamBool('debugUi', false);
 // Workspace interaction defaults for the final chooser and near-field design.
@@ -59,6 +63,7 @@ const SAMPLE_VERSION = 'workspace-selection-v1';
 const USER_CAPTURE_PREVIEW_MS = 4000;
 const DEVICE_CAMERA_SNAPSHOT_WAIT_MS = 2000;
 const DEVICE_CAMERA_SNAPSHOT_POLL_MS = 100;
+const SCENE_CAPTURE_TIMEOUT_MS = 5000;
 const NANOBANANA_REFERENCE_PROMPT_SUFFIX = `Use the provided screenshot only as visual reference. Identify only the object requested by the prompt and isolate that object from the busy scene. Remove all other objects, desk clutter, background context, room context, text, labels, and extra props. Show a single centered object only against a flat neutral gray background with soft even studio lighting, realistic materials, full visibility, and a clean silhouette that is easy to separate from the background.`;
 const NANOBANANA_COMPOSITE_PROMPT_SUFFIX = `Create one clean composite image that combines the referenced objects into a single coherent arrangement. Keep all objects fully visible and unobstructed. Use a flat neutral gray background with no environment, no room context, no floor plane, no extra props, no text, and no labels. Use soft even studio lighting and realistic materials that preserve clear object boundaries and surface shape. The result should be easy to segment from the background for later 3D generation.`;
 
@@ -144,11 +149,9 @@ function applyTextButtonBackgroundColor(button, colorValue) {
 function loadImageIfChanged(imageView, src = '') {
   if (!imageView) return;
   const nextSrc = src || '';
-  imageView.userData ||= {};
-  if ((imageView.userData.lastLoadedSrc || '') === nextSrc) {
-    return;
-  }
-  imageView.userData.lastLoadedSrc = nextSrc;
+  // Compare with the view itself so clearing or restoring it directly cannot
+  // leave a cached source pointing at an older capture.
+  if (imageView.source === nextSrc) return;
   imageView.load(nextSrc);
 }
 
@@ -223,8 +226,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.userFlowPromptCaptureTimer = null;
     this.userFlowPromptCapturePromise = null;
     this.userFlowPromptCaptureResolve = null;
-    this.currentPrompt = getUrlParamString('prompt', DEFAULT_PROMPT);
-    this.lastScreenshotDataUrl = '';
+    this.generationRequests = new WorkspaceGenerationRequestState({
+      prompt: getUrlParamString('prompt', ''),
+    });
+    this.generationNoticeUnread = false;
+    this.captureState = new WorkspaceCaptureState();
     this.currentJobId = null;
     this.pollHandle = null;
     this.isPollingJobs = false;
@@ -236,6 +242,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.isKeyboardPromptCaptureActive = false;
     this.isPromptEditorOpen = false;
     this.promptKeyboard = null;
+    this.promptEditorText = null;
+    this.promptEditDraft = '';
+    this.promptEditCursor = 0;
+    this.promptEditSelectAll = false;
+    this.promptEditorKeyHandler = (event) => this.handlePromptEditorKeyDown(event);
+    this.speechInput = null;
     this.assetInstances = new Map();
     this.assetPreviewModels = new Map();
     this.assetDerivedViews = new Map();
@@ -268,6 +280,15 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.devUiToggleKeyHandler = (event) => this.handleGlobalKeyDown(event);
     this.initialUiTransforms = new Map();
     this.needsXrPanelPlacement = false;
+  }
+
+  get currentPrompt() { return this.generationRequests.draft.prompt; }
+  set currentPrompt(prompt) { this.generationRequests.updateDraft({prompt}); }
+  get lastScreenshotDataUrl() { return this.generationRequests.draft.image; }
+  set lastScreenshotDataUrl(image) {
+    if (this.generationRequests.updateDraft({image})) {
+      this.captureState.invalidate(image ? 'saved' : null);
+    }
   }
 
   createEmptyWorkspaceState() {
@@ -446,7 +467,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     backspacePromptButton.onTriggered = () => this.removeLastPromptCharacter();
 
     const defaultPromptButton = promptActionsRow.addCol({weight: 1 / 3}).addTextButton({
-      text: 'Use Default',
+      text: 'Use example',
       backgroundColor: '#475569',
       fontColor: '#ffffff',
       fontSizeDp: 15,
@@ -1138,6 +1159,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
       paddingY: 0.01,
     });
 
+    if (!this.baselineUiEnabled) {
+      this.userFlowGenerationStatusRow = userGrid.addRow({weight: 0.09});
+      this.userFlowGenerationStatusText = this.userFlowGenerationStatusRow.addText({
+        text: '', fontSizeDp: 17, fontColor: '#bfdbfe', textAlign: 'left',
+      });
+      this.userFlowGenerationStatusRow.element.style.display = 'none';
+    }
+
     const userPreviewRow = this.userFlowPreviewRow = userGrid.addRow({weight: 0.18});
     this.userFlowPreviewPanel = userPreviewRow.addPanel({
       backgroundColor: '#0f172acc',
@@ -1146,7 +1175,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
       showEdge: true,
     });
     const userPreviewGrid = this.userFlowPreviewPanel.addGrid();
-    userPreviewGrid.addRow({weight: 1.0});
+    this.userFlowCaptureCaptionRow = userPreviewGrid.addRow({weight: 0.22});
+    this.userFlowCaptureCaption = this.userFlowCaptureCaptionRow.addText({
+      text: '', fontSizeDp: 17, fontColor: '#bfdbfe',
+    });
+    this.userFlowCaptureCaptionRow.element.style.display = 'none';
+    this.userFlowPreviewImageRow = userPreviewGrid.addRow({weight: 0.78});
     this.userFlowPreviewImage = userPreviewGrid.addImage({
       src: '',
       paddingX: 0.04,
@@ -1209,6 +1243,15 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     this.trackConfirmationPress(this.userFlowButtons[5]);
+    const generateRow = userGrid.addRow({weight: 0.12});
+    this.userFlowGenerateRow = generateRow.element;
+    this.userFlowGenerateButton = generateRow.addTextButton({
+      text: 'Generate', backgroundColor: MODE_GENERATE_COLOR,
+      fontColor: '#ffffff', fontSizeDp: 19, width: 0.92, height: 0.68,
+    });
+    this.userFlowGenerateButton.onTriggered = () => this.generateAsset();
+    this.userFlowGenerateButton.visible = false;
+    this.userFlowGenerateRow.style.display = 'none';
     const composeRow = userGrid.addRow({weight: 0.12});
     this.userFlowComposeRow = composeRow.element;
     this.userFlowComposeButton = composeRow.addTextButton({
@@ -1453,7 +1496,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
     for (const [mode, button] of this.workspaceModeButtons) {
       const active = mode === this.userFlowMode;
       const label = mode[0].toUpperCase() + mode.slice(1);
-      const ariaLabel = active ? label + ', current mode' : label;
+      const unread = mode === 'generate' && this.generationNoticeUnread && !active;
+      const buttonLabel = unread ? `${label} •` : label;
+      if (button.label !== buttonLabel) button.label = buttonLabel;
+      const ariaLabel = active ? label + ', current mode' : unread ? `${label}, generation update` : label;
       const backgroundColor = active
         ? mode === 'generate'
           ? MODE_GENERATE_COLOR
@@ -1617,7 +1663,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   handleGlobalKeyDown(event) {
-    this.handleKeyboardPromptKeyDown(event);
+    if (this.isPromptEditorOpen) return;
+    if (this.baselineUiEnabled) this.handleKeyboardPromptKeyDown(event);
     if (event.defaultPrevented) {
       return;
     }
@@ -1646,7 +1693,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   syncCurrentPromptToUi() {
     this.workspaceState.prompt = this.currentPrompt;
-    if (this.promptKeyboard) {
+    if (this.promptKeyboard && !this.isPromptEditorOpen) {
       this.promptKeyboard.setValue(this.currentPrompt);
     }
     this.refreshPromptText();
@@ -1676,6 +1723,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
       return;
     }
     await this.waitForUserFlowPromptCapture();
+    if (!this.baselineUiEnabled) {
+      this.userFlowAwaitingPromptConfirmation = false;
+      this.updateUserFlowUi();
+      this.setStatus('Prompt ready. Review the image and prompt, then Generate.');
+      return;
+    }
     this.userFlowAwaitingPromptConfirmation = true;
     this.showUserFlowCapturePreview();
     this.updateUserFlowUi();
@@ -1696,7 +1749,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (this.userFlowAwaitingPromptConfirmation) {
       if (event.key === 'Enter') {
         event.preventDefault();
-        void this.confirmUserFlowGeneratePrompt();
+        if (this.baselineUiEnabled) void this.confirmUserFlowGeneratePrompt();
       } else if (event.key === 'Escape') {
         event.preventDefault();
         this.cancelUserFlowGeneratePrompt();
@@ -1755,6 +1808,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (this.debugUiEnabled === enabled) {
       return;
     }
+    this.speechInput?.cancel();
+    if (this.isPromptEditorOpen) this.hidePromptEditor('Prompt edit cancelled.');
 
     if (!enabled && !this.workspaceState.assets.length && this.userFlowMode !== 'generate') {
       this.userFlowMode = 'generate';
@@ -2271,13 +2326,15 @@ export class Sam3dWorkspaceScene extends xb.Script {
     backgroundColor = '#1f2937',
     onTriggered = () => {},
     visible = true,
+    disabled = false,
   } = {}) {
     const button = this.userFlowButtons?.[index];
     if (!button) return;
-    button.text = text;
-    applyTextButtonBackgroundColor(button, backgroundColor);
+    if (button.text !== text) button.text = text;
+    if (button.backgroundColor !== backgroundColor) applyTextButtonBackgroundColor(button, backgroundColor);
     button.onTriggered = (controllerId) => onTriggered(controllerId);
-    button.visible = visible;
+    if (button.visible !== visible) button.visible = visible;
+    if (button.disabled !== disabled) button.disabled = disabled;
   }
 
   getActiveAssetOrdinalText() {
@@ -2306,50 +2363,108 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const assetCount = this.workspaceState.assets.length;
     const hasAssets = assetCount > 0;
     const activeAssetInfo = this.getActiveAssetOrdinalText();
-    const waitingForConfirm =
-      this.userFlowMode === 'generate' && this.userFlowAwaitingPromptConfirmation;
-
     const SLOT_PRIMARY_LEFT = 0;
     const SLOT_PRIMARY_RIGHT = 1;
     const SLOT_SECONDARY_LEFT = 4;
     const SLOT_SECONDARY_RIGHT = 5;
 
+    const generating = this.userFlowMode === 'generate';
     for (let i = 0; i < this.userFlowButtons.length; i++) {
-      this.configureUserFlowButton(i, {visible: false});
+      if (!generating || ![SLOT_PRIMARY_LEFT, SLOT_PRIMARY_RIGHT,
+        SLOT_SECONDARY_LEFT, SLOT_SECONDARY_RIGHT, 6].includes(i)) {
+        if (this.userFlowButtons[i].visible) this.userFlowButtons[i].visible = false;
+      }
     }
     this.userFlowComposeButton.visible = false;
     this.userFlowComposeRow.style.display = 'none';
+    this.userFlowPreviewPanel.visible = generating;
+    this.userFlowCaptureCaptionRow.element.style.display = generating ? 'flex' : 'none';
+    // Reserve a readable area for the actual reference image in XR.
+    const previewStyle = this.userFlowPreviewRow.element.style;
+    previewStyle.height = this.lastScreenshotDataUrl ? 220 : 44;
+    previewStyle.flexGrow = 0;
+    previewStyle.flexShrink = 0;
+    const captionStyle = this.userFlowCaptureCaptionRow.element.style;
+    captionStyle.height = 30;
+    captionStyle.flexGrow = 0;
+    captionStyle.flexShrink = 0;
+    const imageStyle = this.userFlowPreviewImageRow.element.style;
+    imageStyle.height = 0;
+    imageStyle.flexGrow = 1;
+    this.userFlowGenerateButton.visible = generating;
+    this.userFlowGenerateRow.style.display = generating ? 'flex' : 'none';
 
-    if (this.userFlowMode === 'generate') {
-      this.userFlowModeText.text = 'SAM3D WORKSPACE';
-      this.userFlowDetailText.text = waitingForConfirm
-        ? `Review prompt:\n${this.currentPrompt || '(empty)'}`
-        : this.isKeyboardPromptFlowActive()
-          ? `${assetCount} assets\nDescribe an object, then press Enter to review.${hasAssets ? '\nSelect an object to edit it.' : ''}`
-          : `${assetCount} assets\nDescribe an object, then review before generating.${hasAssets ? '\nSelect an object to edit it.' : ''}`;
+    if (generating) {
+      this.userFlowModeText.text = 'Generate';
+      const feedback = this.getGenerationFeedback();
+      if (this.userFlowGenerationStatusText) {
+        if (this.userFlowGenerationStatusText.text !== feedback.text) {
+          this.userFlowGenerationStatusText.text = feedback.text;
+        }
+        this.userFlowGenerationStatusText.fontColor = feedback.error ? '#fca5a5' : '#bfdbfe';
+      }
+      this.configureUserFlowButton(6, {
+        text: feedback.action || '', backgroundColor: '#334155', visible: !!feedback.action,
+        onTriggered: () => this.handleGenerationAction(),
+        disabled: feedback.action === 'Retry request' && (this.captureState.isCapturing ||
+          this.isRecordingPrompt || this.isKeyboardPromptCaptureActive || this.isPromptEditorOpen),
+      });
+      const speechPhase = this.speechInput?.phase;
+      const keyboardFirst = this.isKeyboardPromptFlowActive();
+      const speechLabel = speechPhase === 'starting' ? 'Starting…'
+        : speechPhase === 'stopping' || speechPhase === 'cancelling' ? 'Finishing…'
+          : this.isRecordingPrompt ? 'Stop listening' : 'Speak';
+      const speechPreview = speechPhase && speechPhase !== 'idle'
+        ? `\n${speechPhase === 'starting' ? 'Starting microphone…' : speechPhase === 'listening' ? 'Listening…' : 'Finishing transcription…'}${this.speechInput.interim ? `\n${this.speechInput.interim}` : ''}`
+        : '';
+      this.userFlowDetailText.text = `Prompt\n${this.currentPrompt.trim() ? this.currentPrompt : '(Describe the object in the reference image.)'}${speechPreview}`;
+      const sourceLabels = {
+        'device-camera': 'Camera', scene: 'Rendered scene',
+        'camera-overlay': 'Camera overlay', desktop: 'Test image', saved: 'Saved image',
+      };
+      const caption = this.lastScreenshotDataUrl
+        ? `Reference image · ${sourceLabels[this.captureState.source] || 'Saved image'}`
+        : 'Reference image · Capture a view';
+      if (this.userFlowCaptureCaption.text !== caption) this.userFlowCaptureCaption.text = caption;
+      this.userFlowPreviewImage.visible = !!this.lastScreenshotDataUrl;
+      this.userFlowPreviewImageRow.element.style.display = this.lastScreenshotDataUrl ? 'flex' : 'none';
+      captionStyle.height = this.lastScreenshotDataUrl ? 30 : 44;
+      loadImageIfChanged(this.userFlowPreviewImage, this.lastScreenshotDataUrl);
+      this.userFlowGenerateButton.disabled = !this.generationRequests.canSubmit ||
+        this.captureState.isCapturing || this.isRecordingPrompt ||
+        this.isKeyboardPromptCaptureActive || this.isPromptEditorOpen;
 
       this.configureUserFlowButton(SLOT_PRIMARY_LEFT, {
-        text: this.getUserFlowPromptActionLabel(waitingForConfirm),
-        backgroundColor: '#9a3412',
-        onTriggered: () => this.handleUserFlowRecordAction(),
+        text: USE_DESKTOP_GEMINI_CAPTURE ? 'Load test image'
+          : this.lastScreenshotDataUrl ? 'Retake image' : 'Capture camera',
+        backgroundColor: '#0f766e',
+        onTriggered: () => this.captureScreenshot(USE_DESKTOP_GEMINI_CAPTURE ? 'auto'
+          : this.captureState.source === 'scene' ? 'scene' : 'camera'),
+        disabled: this.captureState.isCapturing,
       });
       this.configureUserFlowButton(SLOT_PRIMARY_RIGHT, {
-        text: 'Capture',
+        text: this.captureState.source === 'scene' ? 'Try camera' : 'Capture scene',
         backgroundColor: '#0f766e',
-        onTriggered: () => this.handleUserFlowCaptureAction(),
-        visible: !waitingForConfirm,
+        onTriggered: () => this.captureScreenshot(this.captureState.source === 'scene' ? 'camera' : 'scene'),
+        visible: this.captureState.cameraUnavailable,
+        disabled: this.captureState.isCapturing,
       });
       this.configureUserFlowButton(SLOT_SECONDARY_LEFT, {
-        text: 'Confirm',
-        backgroundColor: waitingForConfirm ? MODE_GENERATE_COLOR : '#1f2937',
-        onTriggered: () => this.confirmUserFlowGeneratePrompt(),
-        visible: waitingForConfirm,
+        text: keyboardFirst ? 'Type prompt' : speechLabel,
+        backgroundColor: '#9a3412',
+        onTriggered: () => keyboardFirst
+          ? this.togglePromptEditor() : this.handleUserFlowRecordAction(),
+        disabled: this.isPromptEditorOpen || (keyboardFirst && this.isRecordingPrompt) ||
+          speechPhase === 'stopping' || speechPhase === 'cancelling',
       });
       this.configureUserFlowButton(SLOT_SECONDARY_RIGHT, {
-        text: 'Cancel',
-        backgroundColor: '#6b7280',
-        onTriggered: () => this.cancelUserFlowGeneratePrompt(),
-        visible: waitingForConfirm,
+        text: keyboardFirst ? speechLabel
+          : this.isPromptEditorOpen ? 'Close editor' : 'Edit prompt',
+        backgroundColor: '#334155',
+        onTriggered: () => keyboardFirst
+          ? this.togglePromptRecording('prompt') : this.togglePromptEditor(),
+        disabled: keyboardFirst ? this.isPromptEditorOpen || speechPhase === 'stopping' || speechPhase === 'cancelling'
+          : this.isRecordingPrompt || this.isKeyboardPromptCaptureActive,
       });
     } else if (this.userFlowMode === 'segment') {
       this.userFlowModeText.text = 'SAM3D WORKSPACE';
@@ -2376,6 +2491,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
     };
     setDisplay(this.userFlowDetailRow?.element, !!this.userFlowDetailText?.text);
     setDisplay(this.userFlowStatusRow?.element, !!this.userFlowStatusText?.text);
+    setDisplay(this.userFlowGenerationStatusRow?.element,
+      this.userFlowMode === 'generate' && !!this.userFlowGenerationStatusText?.text);
     setDisplay(this.userFlowPreviewRow?.element, !!this.userFlowPreviewPanel?.visible);
     setDisplay(this.userFlowReferenceGalleryRow?.element, !!this.userFlowReferenceGalleryPanel?.visible);
     for (let rowIndex = 0; rowIndex < (this.userFlowButtonRows?.length || 0); rowIndex++) {
@@ -2387,14 +2504,40 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   createPromptKeyboard() {
-    this.promptKeyboard = new Keyboard();
+    // A display-only field keeps headset browsers from opening their native
+    // software keyboard. The XR keyboard owns the editing buffer.
+    this.promptEditorText = new xb.UIText({
+      text: '', pointerEvents: 'none',
+      style: {height: 120, flexShrink: 0, backgroundColor: '#182335', color: '#ffffff',
+        fontSize: 20, textAlign: 'left', verticalAlign: 'top', whiteSpace: 'pre-line'},
+    });
+    this.promptKeyboard = new Keyboard({
+      open: true,
+      onValueChange: (prefix) => this.applyPromptKeyboardPrefix(prefix),
+      onSubmit: () => this.replacePromptEditorSelection('\n'),
+    });
     this.promptKeyboardCard = new xb.UICard({
-      size: {width: 0.72, height: 0.42},
+      size: {width: 0.72, height: 0.64},
       pixelSize: 0.001,
       appearance: 'surface',
       manipulation: true,
+      style: {flexDirection: 'column', padding: 12, gap: 8},
     });
-    this.promptKeyboardCard.add(this.promptKeyboard);
+    const actions = new xb.UIPanel({style: {
+      height: 52, flexShrink: 0, flexDirection: 'row', gap: 6,
+    }});
+    const addAction = (label, onClick) => actions.add(new xb.UIButton({
+      label, onClick, style: {flexGrow: 1, fontSize: 18},
+    }));
+    addAction('←', () => this.movePromptEditorCursor(-1));
+    addAction('→', () => this.movePromptEditorCursor(1));
+    addAction('Clear', () => {
+      this.promptEditSelectAll = true;
+      this.replacePromptEditorSelection('');
+    });
+    addAction('Cancel', () => this.hidePromptEditor('Prompt edit cancelled.'));
+    addAction('Done', () => this.finishPromptEditing());
+    this.promptKeyboardCard.add(this.promptEditorText, this.promptKeyboard, actions);
     this.add(this.promptKeyboardCard);
     this.promptKeyboard.userData.isWorkspaceUiRoot = true;
     this.promptKeyboard.open = false;
@@ -2402,22 +2545,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.promptKeyboardCard.position.set(0, -0.42, 0.1);
     this.promptKeyboardCard.userData.isWorkspaceUiRoot = true;
     this.captureInitialUiTransform('promptKeyboard', this.promptKeyboardCard);
-    this.promptKeyboard.setValue(this.currentPrompt);
+    this.promptKeyboard.setValue('');
     this.setPromptKeyboardInteractionEnabled(false);
 
-    this.promptKeyboard.onValueChange = (text) => {
-      this.currentPrompt = text || '';
-      this.workspaceState.prompt = this.currentPrompt;
-      this.refreshPromptText();
-      this.setStatus('Editing prompt manually...');
-    };
-
-    this.promptKeyboard.onSubmit = (text) => {
-      this.currentPrompt = text || this.currentPrompt;
-      this.workspaceState.prompt = this.currentPrompt;
-      this.refreshPromptText();
-      this.hidePromptEditor('Prompt updated from keyboard.');
-    };
   }
 
   setPromptKeyboardInteractionEnabled(enabled) {
@@ -2744,6 +2874,40 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   bindSpeechRecognizer() {
     const recognizer = xb.core.sound.speechRecognizer;
+    if (!this.baselineUiEnabled) {
+      let previousPhase = 'idle';
+      this.speechInput = new WorkspaceSpeechInput(recognizer, {
+        onChange: () => {
+          const phase = this.speechInput.phase;
+          this.isRecordingPrompt = this.speechInput.busy;
+          this.updateRecordButton();
+          if (phase !== previousPhase) {
+            const status = {
+              starting: 'Starting microphone…', listening: 'Listening for your prompt…',
+              stopping: 'Finishing transcription…', cancelling: 'Stopping speech input…',
+            }[phase];
+            if (status) this.setStatus(status);
+            previousPhase = phase;
+          }
+        },
+        onCommit: (text) => {
+          this.currentPrompt = text;
+          this.workspaceState.prompt = text;
+          this.promptKeyboard?.setValue(text);
+          this.refreshPromptText();
+        },
+        onNoSpeech: () => {
+          if (!this.currentPrompt.trim()) {
+            this.currentPrompt = EXAMPLE_PROMPT;
+            this.workspaceState.prompt = this.currentPrompt;
+            this.refreshPromptText();
+            this.updateUserFlowUi();
+          }
+        },
+        onStatus: (message) => this.setStatus(message),
+      });
+      return;
+    }
     if (!recognizer) {
       this.setStatus(
         'Speech recognition unavailable. Use Edit Prompt or the default prompt.'
@@ -3155,36 +3319,152 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   togglePromptEditor() {
     if (!this.promptKeyboard) return;
+    if (this.speechInput?.busy) {
+      this.setStatus('Finish listening before editing the prompt.');
+      return;
+    }
     if (this.isPromptEditorOpen) {
       this.hidePromptEditor('Prompt editor closed.');
       return;
     }
 
     this.isPromptEditorOpen = true;
-    this.promptKeyboard.setValue(this.currentPrompt || '');
+    this.promptEditDraft = this.currentPrompt || '';
+    this.promptEditCursor = this.promptEditDraft.length;
+    this.promptEditSelectAll = false;
+    this.syncPromptEditor();
     this.promptKeyboard.open = true;
+    this.promptKeyboardCard.size.height = 0.64;
+    this.placePromptKeyboardNearPanel();
     this.promptKeyboardCard.visible = true;
     this.setPromptKeyboardInteractionEnabled(true);
-    this.setStatus('Prompt editor open. Type on the XR keyboard and press Enter.');
+    window.addEventListener('keydown', this.promptEditorKeyHandler);
+    this.setStatus('Edit with the XR keys or hardware keyboard, then choose Done.');
+    this.updateUserFlowUi();
+  }
+
+  syncPromptEditor() {
+    const {promptEditDraft: draft, promptEditCursor: cursor} = this;
+    this.promptKeyboard?.setValue(draft.slice(0, cursor));
+    if (this.promptEditorText) {
+      this.promptEditorText.text = this.promptEditSelectAll ? `Selected: ${draft}`
+        : `${draft.slice(0, cursor)}│${draft.slice(cursor)}`;
+    }
+  }
+
+  applyPromptKeyboardPrefix(prefix) {
+    if (!this.isPromptEditorOpen) return;
+    const draft = this.promptEditDraft;
+    if (this.promptEditSelectAll) {
+      const oldPrefix = draft.slice(0, this.promptEditCursor);
+      // A key either appended to the prefix or removed its last character.
+      prefix = prefix.startsWith(oldPrefix) ? prefix.slice(oldPrefix.length) : '';
+      this.promptEditDraft = prefix;
+    } else {
+      this.promptEditDraft = prefix + draft.slice(this.promptEditCursor);
+    }
+    this.promptEditCursor = prefix.length;
+    this.promptEditSelectAll = false;
+    this.syncPromptEditor();
+  }
+
+  replacePromptEditorSelection(text, backward = false) {
+    let start = this.promptEditSelectAll ? 0 : this.promptEditCursor;
+    const end = this.promptEditSelectAll ? this.promptEditDraft.length : this.promptEditCursor;
+    if (backward && !this.promptEditSelectAll && start > 0) {
+      start -= Array.from(this.promptEditDraft.slice(0, start)).at(-1).length;
+    }
+    this.promptEditDraft = this.promptEditDraft.slice(0, start) + text + this.promptEditDraft.slice(end);
+    this.promptEditCursor = start + text.length;
+    this.promptEditSelectAll = false;
+    this.syncPromptEditor();
+  }
+
+  movePromptEditorCursor(direction) {
+    if (this.promptEditSelectAll) this.promptEditCursor = direction < 0 ? 0 : this.promptEditDraft.length;
+    else if (direction < 0) {
+      this.promptEditCursor -= Array.from(this.promptEditDraft.slice(0, this.promptEditCursor)).at(-1)?.length || 0;
+    } else {
+      this.promptEditCursor += Array.from(this.promptEditDraft.slice(this.promptEditCursor))[0]?.length || 0;
+    }
+    this.promptEditSelectAll = false;
+    this.syncPromptEditor();
+  }
+
+  handlePromptEditorKeyDown(event) {
+    if (!this.isPromptEditorOpen || event.defaultPrevented || event.isComposing) return;
+    const modifier = event.ctrlKey || event.metaKey;
+    if (modifier && event.key.toLowerCase() === 'a') {
+      this.promptEditCursor = this.promptEditDraft.length;
+      this.promptEditSelectAll = true;
+      this.syncPromptEditor();
+    } else if (modifier || event.altKey) return;
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      this.movePromptEditorCursor(event.key === 'ArrowLeft' ? -1 : 1);
+    } else if (event.key === 'Home' || event.key === 'End') {
+      this.promptEditCursor = event.key === 'Home' ? 0 : this.promptEditDraft.length;
+      this.promptEditSelectAll = false;
+      this.syncPromptEditor();
+    } else if (event.key === 'Backspace') this.replacePromptEditorSelection('', true);
+    else if (event.key === 'Delete') {
+      if (this.promptEditSelectAll) this.replacePromptEditorSelection('');
+      else {
+        const next = Array.from(this.promptEditDraft.slice(this.promptEditCursor))[0]?.length || 0;
+        this.promptEditDraft = this.promptEditDraft.slice(0, this.promptEditCursor) +
+          this.promptEditDraft.slice(this.promptEditCursor + next);
+        this.syncPromptEditor();
+      }
+    } else if (event.key === 'Enter') this.replacePromptEditorSelection('\n');
+    else if (Array.from(event.key).length === 1) this.replacePromptEditorSelection(event.key);
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  finishPromptEditing() {
+    if (!this.isPromptEditorOpen) return;
+    this.currentPrompt = this.promptEditDraft;
+    this.workspaceState.prompt = this.currentPrompt;
+    this.hidePromptEditor('Prompt updated. Review it before generating.');
+    this.refreshPromptText();
+  }
+
+  placePromptKeyboardNearPanel() {
+    const panel = this.debugUiEnabled ? this.mainPanel : this.userFlowPanel;
+    const keyboardCard = this.promptKeyboardCard;
+    if (!panel || !keyboardCard) return;
+    const panelHeight = panel.size?.height || (this.debugUiEnabled ? 0.92 : 0.72);
+    const keyboardHeight = keyboardCard.size?.height || 0.42;
+    panel.updateMatrix();
+    keyboardCard.position.set(0, -(panelHeight / 2 + keyboardHeight / 2 + 0.04), 0.01)
+      .applyMatrix4(panel.matrix);
+    keyboardCard.quaternion.copy(panel.quaternion);
+    keyboardCard.scale.copy(panel.scale);
+    keyboardCard.updateMatrixWorld(true);
   }
 
   hidePromptEditor(statusText = 'Prompt editor closed.') {
     if (!this.promptKeyboard) return;
+    window.removeEventListener('keydown', this.promptEditorKeyHandler);
     this.isPromptEditorOpen = false;
     this.promptKeyboard.open = false;
+    this.promptEditDraft = '';
+    this.promptEditCursor = 0;
+    this.promptEditSelectAll = false;
     this.promptKeyboardCard.visible = false;
     this.setPromptKeyboardInteractionEnabled(false);
     this.setStatus(statusText);
+    this.updateUserFlowUi();
   }
 
   restoreDefaultPrompt() {
-    this.currentPrompt = DEFAULT_PROMPT;
+    this.currentPrompt = EXAMPLE_PROMPT;
     this.workspaceState.prompt = this.currentPrompt;
     if (this.promptKeyboard) {
       this.promptKeyboard.setValue(this.currentPrompt);
     }
     this.refreshPromptText();
-    this.setStatus('Default prompt restored.');
+    this.setStatus('Example prompt selected.');
   }
 
   removeLastPromptCharacter() {
@@ -3209,19 +3489,19 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     const mainPreviewImage = this.previewImage || null;
-    const mainPreviewSrc = mainPreviewImage?.src || '';
+    const mainPreviewSrc = mainPreviewImage?.source || '';
     const previewPanel = this.userFlowPreviewPanel || null;
     const referencePanel = this.userFlowReferenceGalleryPanel || null;
     const previewImage = this.userFlowPreviewImage || null;
     const referenceSlots = this.userFlowReferenceGallerySlots || [];
     const previewVisible = previewPanel?.visible ?? false;
     const referenceVisible = referencePanel?.visible ?? false;
-    const previewSrc = previewImage?.src || '';
+    const previewSrc = previewImage?.source || '';
     const slotStates = referenceSlots.map((slot) => ({
       panel: slot?.panel || null,
       image: slot?.image || null,
       panelVisible: slot?.panel?.visible ?? false,
-      src: slot?.image?.src || '',
+      src: slot?.image?.source || '',
     }));
 
     if (previewPanel) previewPanel.visible = false;
@@ -3270,7 +3550,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const startedAt = performance.now();
     while (performance.now() - startedAt < DEVICE_CAMERA_SNAPSHOT_WAIT_MS) {
       if (camera.loaded) {
-        const snapshot = await camera.getSnapshot({outputFormat: 'base64'});
+        const snapshot = await camera.captureSnapshot({outputFormat: 'base64'});
         if (snapshot) {
           return snapshot;
         }
@@ -3280,14 +3560,62 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     return null;
   }
-  async captureScreenshot() {
+
+  async withWorkspaceCaptureUiHidden(callback) {
+    const panels = [this.mainPanel, this.selectionPanel, this.transformPanel,
+      this.libraryPanel, this.userFlowPanel, this.promptKeyboardCard].filter(Boolean);
+    const visibility = panels.map((panel) => panel.visible);
+    const debugUi = this.debugUiEnabled;
+    this.workspaceModeCaptureDepth += 1;
+    this.updateWorkspaceModeNavigation();
+    panels.forEach((panel) => { panel.visible = false; });
+    try {
+      return await callback();
+    } finally {
+      this.workspaceModeCaptureDepth -= 1;
+      if (!this.captureState.isDisposed) {
+        if (debugUi === this.debugUiEnabled) {
+          panels.forEach((panel, index) => { panel.visible = visibility[index]; });
+        } else {
+          this.setDebugPanelVisibility(this.debugUiEnabled);
+        }
+        if (this.promptKeyboardCard) this.promptKeyboardCard.visible = this.isPromptEditorOpen;
+        this.updateWorkspaceModeNavigation();
+      }
+    }
+  }
+
+  async captureRenderedScene() {
+    let timeout;
+    try {
+      return await Promise.race([
+        xb.core.screenshotSynthesizer.getScreenshot(false),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Scene capture timed out. Try again.')), SCENE_CAPTURE_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async captureScreenshot(source = 'auto') {
+    const id = this.captureState.begin();
+    if (id === null) return;
     this.setStatus('Capturing screenshot...');
+    this.updateUserFlowUi();
     try {
       let image = '';
       let captureSource = 'scene';
-      if (USE_DESKTOP_GEMINI_CAPTURE) {
+      if (source === 'auto' && USE_DESKTOP_GEMINI_CAPTURE) {
         image = await loadImageAsDataUrl(DESKTOP_GEMINI_CAPTURE_URL);
         captureSource = 'desktop';
+      } else if (source === 'camera') {
+        image = await this.getDeviceCameraSnapshotWithRetry();
+        if (!image) throw new Error('Camera unavailable. Capture scene records virtual content only.');
+        captureSource = 'device-camera';
+      } else if (source === 'scene') {
+        image = await this.withWorkspaceCaptureUiHidden(() => this.captureRenderedScene());
       } else {
         await this.withNanobananaCapturePanelsHidden(async () => {
           const snapshot = await this.getDeviceCameraSnapshotWithRetry();
@@ -3302,7 +3630,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
         });
       }
 
-      this.lastScreenshotDataUrl = image;
+      if (!image) throw new Error('No image was captured. Try again.');
+      if (!this.captureState.succeed(id, captureSource)) return;
+      this.generationRequests.updateDraft({image});
       this.workspaceState.lastScreenshotDataUrl = image;
       loadImageIfChanged(this.previewImage, image);
       if (this.userFlowPreviewImage) {
@@ -3319,8 +3649,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
               : 'Scene screenshot captured.'
       );
     } catch (error) {
+      let message = error instanceof Error ? error.message : String(error);
+      if (source === 'camera' && !message.includes('Capture scene')) {
+        message = `Check camera permission. Capture scene records virtual content only. ${message}`;
+      }
+      if (!this.captureState.fail(id, message, source)) return;
       console.error('Failed to capture screenshot.', error);
-      this.setStatus('Screenshot capture failed.');
+      this.setStatus(`Capture failed. ${message}`);
+      this.updateUserFlowUi();
     }
   }
 
@@ -3367,6 +3703,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   togglePromptRecording(purpose = 'prompt', {appendToExisting = false, scheduleCapture = null} = {}) {
+    if (!this.baselineUiEnabled && purpose === 'prompt' && this.speechInput) {
+      if (this.isPromptEditorOpen) return;
+      if (this.speechInput.busy) this.speechInput.stop();
+      else this.speechInput.start(appendToExisting ? this.currentPrompt : '');
+      return;
+    }
     const recognizer = xb.core.sound.speechRecognizer;
     if (!recognizer) {
       this.setStatus('Speech recognition is unavailable in this browser.');
@@ -3439,6 +3781,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
       return;
     }
 
+    if (!this.baselineUiEnabled) {
+      this.updateUserFlowUi();
+      return;
+    }
+
     this.userFlowPreviewPanel.visible = true;
     this.updateUserFlowPanelRows();
     if (this.userCapturePreviewTimer) {
@@ -3454,6 +3801,13 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   hideUserFlowCapturePreview() {
+    if (!this.baselineUiEnabled) {
+      if (this.userFlowPreviewPanel) {
+        this.userFlowPreviewPanel.visible = this.userFlowMode === 'generate' && !this.captureState.isDisposed;
+      }
+      this.updateUserFlowPanelRows();
+      return;
+    }
     if (this.userCapturePreviewTimer) {
       clearTimeout(this.userCapturePreviewTimer);
       this.userCapturePreviewTimer = null;
@@ -3474,6 +3828,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     await this.waitForUserFlowPromptCapture();
+    if (!this.baselineUiEnabled) {
+      this.userFlowAwaitingPromptConfirmation = false;
+      this.updateUserFlowUi();
+      this.setStatus('Prompt ready. Review the image and prompt, then Generate.');
+      return;
+    }
     this.userFlowAwaitingPromptConfirmation = true;
     this.showUserFlowCapturePreview();
     this.updateUserFlowUi();
@@ -3541,7 +3901,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       return;
     }
 
-    if (this.currentJobId) {
+    if (this.hasBlockingWorkspaceJob()) {
       this.setStatus('Wait for the current backend job to finish before changing phases.');
       return;
     }
@@ -3550,6 +3910,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.confirmationTranscript = '';
     this.recordingPurpose = 'prompt';
     this.userFlowMode = 'generate';
+    this.generationNoticeUnread = false;
     this.isSelectionMode = false;
     this.selectionController?.setDrawMode(false);
     this.hideUserFlowCapturePreview();
@@ -4438,11 +4799,17 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.updateSelectionUi();
   }
 
+  hasBlockingWorkspaceJob() {
+    return [...this.activeJobs.values()].some((job) => job.queueGroup !== 'generation') ||
+      (!!this.currentJobId && !this.activeJobs.has(this.currentJobId) &&
+        this.currentJobId !== this.generationRequests.request?.jobId);
+  }
+
   async switchWorkspaceMode(mode) {
     if (!WORKSPACE_MODES.includes(mode) || mode === this.userFlowMode ||
         this.debugUiEnabled || this.baselineUiEnabled || this.workspaceModeTransition ||
         this.assetChooser?.group || this.hasActiveWorkspaceGesture()) return;
-    if (this.currentJobId) {
+    if (this.hasBlockingWorkspaceJob()) {
       this.setStatus('Wait for the current job to finish before switching modes.');
       return;
     }
@@ -4478,12 +4845,13 @@ export class Sam3dWorkspaceScene extends xb.Script {
         this.setStatus('Could not save the workspace. Try switching modes again.');
         return;
       }
-      if (this.currentJobId || this.isRecordingPrompt || this.isKeyboardPromptCaptureActive ||
+      if (this.hasBlockingWorkspaceJob() || this.isRecordingPrompt || this.isKeyboardPromptCaptureActive ||
           this.userFlowAwaitingPromptConfirmation || this.userFlowPromptCapturePromise) {
         this.setStatus('Finish the current prompt or job before switching modes.');
         return;
       }
       this.userFlowMode = mode;
+      if (this.isPromptEditorOpen) this.hidePromptEditor('Prompt editor closed.');
       this.hideUserFlowCapturePreview();
       if (mode === 'segment') {
         this.applySegmentModeDefaults({preserveActive: true});
@@ -4972,33 +5340,159 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
   }
 
+  getGenerationFeedback() {
+    const request = this.generationRequests.request;
+    if (!request) return {text: this.generationRequests.canSubmit ? 'Ready to generate.' : 'Capture an image and enter a prompt.'};
+    switch (request.phase) {
+      case 'submitting': return {text: 'Submitting request…'};
+      case 'waiting': return {
+        text: request.jobStatus === 'running' ? 'Generating asset. You can keep working.' : 'Generation queued. You can keep working.',
+        action: 'Stop waiting',
+      };
+      case 'loading': return {text: 'Loading the generated asset…'};
+      case 'complete': return {text: 'Asset added to the workspace.'};
+      case 'stopped': return {text: 'Stopped waiting. The backend job may still run.', action: 'Resume waiting'};
+      case 'failed': {
+        if (request.failureStage === 'polling') {
+          return {text: 'Could not check the job. Resume waiting for the existing job.', action: 'Resume waiting', error: true};
+        }
+        if (request.failureStage === 'loading' && request.resultAsset) {
+          return {text: 'Asset loading failed. Retry loading the result.', action: 'Retry loading', error: true};
+        }
+        const message = truncatePromptPreview(String(request.message || 'Generation failed.'), 90);
+        if (request.failureStage === 'submitting') {
+          return {text: `Submission failed. The server may have received it. ${message}`, error: true,
+            action: this.generationRequests.draftMatchesRequest ? 'Retry request' : ''};
+        }
+        return {text: `Generation failed. ${message}`, error: true,
+          action: request.failureStage === 'waiting' && this.generationRequests.draftMatchesRequest ? 'Retry request' : ''};
+      }
+      default: return {text: 'Preparing request.'};
+    }
+  }
+
+  refreshGenerationFeedback(notify = false) {
+    if (notify && this.userFlowMode !== 'generate') this.generationNoticeUnread = true;
+    if (this.debugUiEnabled && this.userFlowMode === 'generate') {
+      this.setStatus(this.getGenerationFeedback().text);
+    }
+    if (this.userFlowMode === 'generate') this.updateUserFlowUi();
+    else this.updateWorkspaceModeNavigation();
+  }
+
+  async handleGenerationAction() {
+    const request = this.generationRequests.request;
+    if (!request) return;
+    const {id, jobId} = request;
+    if (request.phase === 'waiting') {
+      if (!this.generationRequests.stopWaiting(id)) return;
+      this.activeJobs.delete(jobId);
+      this.resetJobGroupStateIfIdle('generation');
+      this.syncCurrentJobId();
+      this.refreshGenerationFeedback();
+    } else if (request.phase === 'stopped' || request.failureStage === 'polling') {
+      if (!this.generationRequests.resumeWaiting(id)) return;
+      this.trackGenerationRequest(id, jobId);
+      this.refreshGenerationFeedback();
+    } else if (request.failureStage === 'loading') {
+      if (!this.generationRequests.retryLoading(id)) return;
+      this.refreshGenerationFeedback();
+      await this.loadGenerationResult(id, request.snapshot, request.resultAsset);
+    } else if (request.phase === 'failed' && !this.captureState.isCapturing && !this.isRecordingPrompt &&
+        !this.isKeyboardPromptCaptureActive && !this.isPromptEditorOpen) {
+      const retry = this.generationRequests.retrySubmission();
+      if (retry) await this.submitGenerationRequest(retry);
+    }
+  }
+
   async generateAsset() {
-    if (!this.lastScreenshotDataUrl) {
+    if (this.captureState.isCapturing || this.isRecordingPrompt ||
+        this.isKeyboardPromptCaptureActive || this.isPromptEditorOpen) {
+      this.setStatus('Finish capture or prompt editing before generating.');
+      return;
+    }
+    if (!this.lastScreenshotDataUrl.trim()) {
       this.setStatus('Capture a screenshot before generating.');
       return;
     }
 
-    if (!this.currentPrompt) {
+    if (!this.currentPrompt.trim()) {
       this.setStatus('Provide a prompt before generating.');
       return;
     }
 
-    const job = await this.apiClient.createGenerationJob({
-      sessionId: this.sessionId,
-      prompt: this.currentPrompt,
-      image: this.lastScreenshotDataUrl,
-    });
-    this.setStatus(`Generation job queued: ${job.jobId}`);
-    this.startPollingJob(job.jobId, {
-      jobLabel: 'Generation',
-      queueGroup: 'generation',
-      itemLabel: 'Object',
-      runningVerb: 'generating',
+    const request = this.generationRequests.beginSubmission();
+    if (!request) return;
+    await this.submitGenerationRequest(request);
+  }
+
+  async submitGenerationRequest(request) {
+    if (this.userFlowMode === 'generate') this.setStatus('');
+    this.refreshGenerationFeedback();
+    const {id, snapshot} = request;
+    try {
+      const job = await this.apiClient.createGenerationJob({
+        sessionId: this.sessionId,
+        prompt: snapshot.prompt,
+        image: snapshot.image,
+      });
+      if (!this.generationRequests.isCurrent(id)) return;
+      if (!this.generationRequests.markWaiting(id, job?.jobId)) {
+        throw new Error('Generation did not return a job ID.');
+      }
+      this.trackGenerationRequest(id, job.jobId);
+      this.refreshGenerationFeedback();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.generationRequests.fail(id, 'submitting', message)) {
+        this.refreshGenerationFeedback(true);
+      }
+    }
+  }
+
+  trackGenerationRequest(id, jobId) {
+    const tracked = this.startPollingJob(jobId, {
+      jobLabel: 'Generation', queueGroup: 'generation', itemLabel: 'Object',
+      runningVerb: 'generating', quiet: true,
+      onUpdate: (update) => {
+        if (this.generationRequests.markJobStatus(id, update.status)) this.refreshGenerationFeedback();
+      },
       onCompleted: async (update) => {
-        await this.loadGeneratedAsset(update.asset, 'Generated');
+        if (!this.generationRequests.isCurrent(id)) return;
+        if (!update.asset?.assetId || !update.asset?.glbUrl) {
+          if (this.generationRequests.fail(id, 'waiting', 'Generation returned an invalid asset.')) {
+            this.refreshGenerationFeedback(true);
+          }
+          return;
+        }
+        if (!this.generationRequests.markLoading(id, update.asset)) return;
+        this.refreshGenerationFeedback();
+        await this.loadGenerationResult(id, this.generationRequests.request.snapshot, update.asset);
+      },
+      onFailed: (message, stage = 'waiting') => {
+        if (this.generationRequests.fail(id, stage, message)) this.refreshGenerationFeedback(true);
       },
       failedMessage: 'Generation failed.',
     });
+    if (tracked === false && this.generationRequests.fail(id, 'waiting', 'The job ID is already tracked.')) {
+      this.refreshGenerationFeedback(true);
+    }
+  }
+
+  async loadGenerationResult(id, snapshot, asset) {
+    try {
+      const root = await this.loadGeneratedAsset(asset, 'Generated', {
+        isCurrent: () => this.generationRequests.isCurrent(id),
+        preserveDraft: true, preserveSelection: true, quiet: true,
+        requestPrompt: snapshot.prompt, requestImage: snapshot.image,
+      });
+      if (!this.generationRequests.isCurrent(id)) return;
+      if (!root) throw new Error('The asset could not be loaded.');
+      if (this.generationRequests.complete(id, asset.assetId)) this.refreshGenerationFeedback(true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.generationRequests.fail(id, 'loading', message)) this.refreshGenerationFeedback(true);
+    }
   }
 
   getJobGroupState(groupKey) {
@@ -5093,6 +5587,17 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }, POLL_INTERVAL_MS);
   }
 
+  async waitForGenerationPoll(promise) {
+    let timeout;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Job status request timed out.')), GENERATION_POLL_TIMEOUT_MS);
+      })]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   async pollTrackedJobs() {
     const trackedJobs = [...this.activeJobs.values()]
       .sort((a, b) => a.submittedAt - b.submittedAt);
@@ -5103,8 +5608,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     let jobSummariesById = new Map();
+    const hasGeneration = trackedJobs.some((job) => job.queueGroup === 'generation');
     try {
-      const jobsPayload = await this.apiClient.listJobs();
+      const listing = this.apiClient.listJobs();
+      const jobsPayload = await (hasGeneration ? this.waitForGenerationPoll(listing) : listing);
       const jobItems = Array.isArray(jobsPayload?.items) ? jobsPayload.items : [];
       jobSummariesById = new Map(jobItems.map((job) => [job.jobId, job]));
     } catch (error) {
@@ -5114,29 +5621,45 @@ export class Sam3dWorkspaceScene extends xb.Script {
     let primaryStatus = null;
 
     for (const trackedJob of trackedJobs) {
+      if (this.activeJobs.get(trackedJob.jobId) !== trackedJob) continue;
       const jobSummary = jobSummariesById.get(trackedJob.jobId);
       let update;
       try {
-        update = await this.apiClient.getJob(trackedJob.jobId);
+        const lookup = this.apiClient.getJob(trackedJob.jobId);
+        update = await (trackedJob.queueGroup === 'generation' ? this.waitForGenerationPoll(lookup) : lookup);
       } catch (error) {
+        if (this.activeJobs.get(trackedJob.jobId) !== trackedJob) continue;
         console.error(`${trackedJob.jobLabel} polling failed.`, error);
         if (jobSummary?.status === 'queued' || jobSummary?.status === 'running') {
-          if (!primaryStatus) {
+          trackedJob.onUpdate?.(jobSummary);
+          if (!trackedJob.quiet && !primaryStatus) {
             primaryStatus = {trackedJob, update: jobSummary};
           }
           continue;
         }
-        if (jobSummary?.status === 'completed' || jobSummary?.status === 'failed') {
+        if (!trackedJob.quiet && (jobSummary?.status === 'completed' || jobSummary?.status === 'failed')) {
           continue;
         }
         this.activeJobs.delete(trackedJob.jobId);
         this.resetJobGroupStateIfIdle(trackedJob.queueGroup);
-        this.setStatus(`${trackedJob.jobLabel} polling failed.`);
+        trackedJob.onFailed?.('Could not check the job status.', 'polling');
+        if (!trackedJob.quiet) this.setStatus(`${trackedJob.jobLabel} polling failed.`);
+        continue;
+      }
+
+      if (this.activeJobs.get(trackedJob.jobId) !== trackedJob) continue;
+
+      if (!update || !['queued', 'running', 'completed', 'failed'].includes(update.status)) {
+        this.activeJobs.delete(trackedJob.jobId);
+        this.resetJobGroupStateIfIdle(trackedJob.queueGroup);
+        trackedJob.onFailed?.('The job returned an unknown status.', 'polling');
+        if (!trackedJob.quiet) this.setStatus(`${trackedJob.jobLabel} returned an unknown status.`);
         continue;
       }
 
       if (update.status === 'queued' || update.status === 'running') {
-        if (!primaryStatus) {
+        trackedJob.onUpdate?.(update);
+        if (!trackedJob.quiet && !primaryStatus) {
           primaryStatus = {trackedJob, update};
         }
         continue;
@@ -5157,13 +5680,21 @@ export class Sam3dWorkspaceScene extends xb.Script {
       }
 
       if (update.status === 'failed') {
-        this.setStatus(update.error || trackedJob.failedMessage);
+        trackedJob.onFailed?.(update.error || trackedJob.failedMessage);
+        if (!trackedJob.quiet) this.setStatus(update.error || trackedJob.failedMessage);
         this.resetJobGroupStateIfIdle(trackedJob.queueGroup);
         continue;
       }
 
       this.handledCompletedJobIds.add(trackedJob.jobId);
-      await trackedJob.onCompleted?.(update);
+      if (trackedJob.quiet) {
+        // Asset downloads must not hold up polling for other jobs.
+        Promise.resolve(trackedJob.onCompleted?.(update)).catch((error) => {
+          trackedJob.onFailed?.(error instanceof Error ? error.message : String(error), 'loading');
+        });
+      } else {
+        await trackedJob.onCompleted?.(update);
+      }
       this.resetJobGroupStateIfIdle(trackedJob.queueGroup);
     }
 
@@ -5176,9 +5707,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.scheduleJobPoll();
   }
 
-  startPollingJob(jobId, {jobLabel = 'Job', onCompleted, failedMessage = 'Job failed.', queueGroup = null, itemLabel = '', runningVerb = 'running'} = {}) {
+  startPollingJob(jobId, {jobLabel = 'Job', onCompleted, onFailed, onUpdate, quiet = false, failedMessage = 'Job failed.', queueGroup = null, itemLabel = '', runningVerb = 'running'} = {}) {
     if (this.activeJobs.has(jobId) || this.handledCompletedJobIds.has(jobId)) {
-      return;
+      return false;
     }
 
     let sequenceNumber = null;
@@ -5192,6 +5723,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       jobId,
       jobLabel,
       onCompleted,
+      onFailed,
+      onUpdate,
+      quiet,
       failedMessage,
       queueGroup,
       itemLabel,
@@ -5202,13 +5736,17 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.activeJobs.set(jobId, trackedJob);
     this.syncCurrentJobId();
-    this.setStatus(this.formatTrackedJobStatus(trackedJob, {status: 'queued'}));
+    if (!quiet) this.setStatus(this.formatTrackedJobStatus(trackedJob, {status: 'queued'}));
     this.scheduleJobPoll();
+    return true;
   }
-  async instantiateAssetRecord(assetRecord, {setActive = true} = {}) {
-    this.setStatus(`Loading asset ${assetRecord.assetId}...`);
+  async instantiateAssetRecord(assetRecord, {setActive = true, isCurrent = null, preserveInteraction = false, quiet = false} = {}) {
+    if (isCurrent && !isCurrent()) return null;
+    if (!quiet) this.setStatus(`Loading asset ${assetRecord.assetId}...`);
 
-    this.removeAssetInstance(assetRecord.assetId);
+    if (!preserveInteraction || this.assetInstances.has(assetRecord.assetId)) {
+      this.removeAssetInstance(assetRecord.assetId);
+    }
 
     const authoredRoot = new THREE.Group();
     authoredRoot.name = `AssetRoot-${assetRecord.assetId}`;
@@ -5222,7 +5760,21 @@ export class Sam3dWorkspaceScene extends xb.Script {
     previewModel.userData.isAssetPreviewModel = true;
     authoredRoot.add(previewModel);
 
-    await previewModel.load(assetRecord.glbUrl);
+    const discardPendingModel = () => {
+      previewModel.removeFromParent();
+      previewModel.dispose?.();
+      authoredRoot.removeFromParent();
+    };
+    try {
+      await previewModel.load(assetRecord.glbUrl);
+    } catch (error) {
+      if (isCurrent) discardPendingModel();
+      throw error;
+    }
+    if (isCurrent && !isCurrent()) {
+      discardPendingModel();
+      return null;
+    }
     this.markModelViewerHelperNodes(previewModel);
     // ModelViewer rebuilds interaction surfaces on every manipulation write.
     // The workspace owns picking for the lifetime of this visual-only preview.
@@ -5271,16 +5823,26 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.setActiveAsset(assetRecord.assetId);
       this.applyAssetViewMode(assetRecord.assetId);
     } else {
-      this.applyAssetViewMode(assetRecord.assetId);
-      this.applyWorkspaceInteractionPolicy();
+      this.applyAssetViewMode(assetRecord.assetId, {refreshUi: !preserveInteraction});
+      if (!preserveInteraction) this.applyWorkspaceInteractionPolicy();
       this.updateSelectionUi();
     }
 
     return authoredRoot;
   }
-  async loadGeneratedAsset(asset, sourceLabel = 'Generated') {
+  async loadGeneratedAsset(asset, sourceLabel = 'Generated', {
+    isCurrent = null, preserveDraft = false, preserveSelection = false, quiet = false,
+    requestPrompt = null, requestImage = null,
+  } = {}) {
+    if (isCurrent && !isCurrent()) return null;
     const existingRecord = this.getAssetRecord(asset.assetId);
     const assetRecord = this.createAssetRecordFromResponse(asset, existingRecord);
+    if (requestPrompt && !asset.metadata?.prompt) assetRecord.prompt = requestPrompt;
+    if (requestImage && !asset.thumbnailUrl) assetRecord.thumbnailUrl = requestImage;
+    if (preserveSelection && this.assetInstances.has(asset.assetId) &&
+        existingRecord?.glbUrl !== assetRecord.glbUrl) {
+      throw new Error('An asset with this ID already exists.');
+    }
 
     if (
       existingRecord &&
@@ -5288,26 +5850,33 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.assetInstances.has(assetRecord.assetId)
     ) {
       this.upsertAssetRecord(assetRecord);
-      this.setActiveAsset(assetRecord.assetId);
-      this.currentPrompt = assetRecord.prompt || this.currentPrompt;
-      this.workspaceState.prompt = this.currentPrompt;
-      this.refreshPromptText();
-      this.setStatus(
+      if (!preserveSelection) this.setActiveAsset(assetRecord.assetId);
+      if (!preserveDraft) {
+        this.currentPrompt = assetRecord.prompt || this.currentPrompt;
+        this.workspaceState.prompt = this.currentPrompt;
+        this.refreshPromptText();
+      }
+      if (!quiet) this.setStatus(
         `${sourceLabel} asset already loaded. Active asset: ${assetRecord.assetId}. Workspace assets: ${this.workspaceState.assets.length}.`
       );
-      return this.assetInstances.get(assetRecord.assetId)?.authoredRoot || null;
+      return this.assetInstances.get(assetRecord.assetId) || null;
     }
 
-    const authoredRoot = await this.instantiateAssetRecord(assetRecord);
+    const authoredRoot = await this.instantiateAssetRecord(assetRecord, {
+      isCurrent, setActive: !preserveSelection, preserveInteraction: preserveSelection, quiet,
+    });
+    if (!authoredRoot || (isCurrent && !isCurrent())) return null;
     assetRecord.transformMatrix = this.getPersistedTransformMatrix(
       authoredRoot,
       matrixToArray(authoredRoot)
     );
     this.upsertAssetRecord(assetRecord);
-    this.currentPrompt = assetRecord.prompt || this.currentPrompt;
-    this.workspaceState.prompt = this.currentPrompt;
-    this.refreshPromptText();
-    this.setStatus(
+    if (!preserveDraft) {
+      this.currentPrompt = assetRecord.prompt || this.currentPrompt;
+      this.workspaceState.prompt = this.currentPrompt;
+      this.refreshPromptText();
+    }
+    if (!quiet) this.setStatus(
       `${sourceLabel} asset loaded. Active asset: ${assetRecord.assetId}. Workspace assets: ${this.workspaceState.assets.length}.`
     );
     return authoredRoot;
@@ -5371,6 +5940,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
       return;
     }
 
+    this.speechInput?.cancel();
+    if (this.isPromptEditorOpen) this.hidePromptEditor('Prompt edit cancelled.');
+    this.invalidateGenerationRequest();
+    this.captureState.invalidate(saved.workspace.lastScreenshotDataUrl ? 'saved' : null);
     this.clearAssetInstances();
     this.workspaceState = {
       sessionId: saved.workspace.sessionId || this.sessionId,
@@ -5426,7 +5999,20 @@ export class Sam3dWorkspaceScene extends xb.Script {
     applyAuthoredAssetTransform(model, transformArray);
   }
 
+  invalidateGenerationRequest() {
+    const jobId = this.generationRequests.request?.jobId;
+    if (jobId) {
+      this.activeJobs.delete(jobId);
+      this.resetJobGroupStateIfIdle('generation');
+      this.syncCurrentJobId();
+    }
+    this.generationRequests.invalidate();
+  }
+
   resetWorkspace() {
+    this.speechInput?.cancel();
+    this.invalidateGenerationRequest();
+    this.captureState.invalidate();
     if (this.pollHandle) {
       clearTimeout(this.pollHandle);
       this.pollHandle = null;
@@ -5476,6 +6062,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       }
     }
     this.restoreInitialUiTransform('promptKeyboard', this.promptKeyboardCard);
+    if (this.isPromptEditorOpen) this.placePromptKeyboardNearPanel();
   }
 
   placeWorkspaceUiOnXrEntry(frame) {
@@ -5510,6 +6097,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   restoreUiAfterXrSessionChange(statusText = null) {
+    this.speechInput?.cancel();
+    if (this.isPromptEditorOpen) this.hidePromptEditor('Prompt edit cancelled.');
     this.assetToolbox?.invalidatePendingPresses();
     if (this.debugResetConfirmationAssetId) this.cancelDebugSegmentationReset();
     if (this.legacyRemovalConfirmation) this.cancelLegacyRemoval();
@@ -5534,9 +6123,8 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.refreshPromptText();
     this.syncSelectionController();
     this.syncTransformGizmo();
-    if (this.promptKeyboard) {
-      this.promptKeyboard.setValue(this.currentPrompt);
-    }
+    if (this.isPromptEditorOpen) this.syncPromptEditor();
+    else this.promptKeyboard?.setValue('');
     this.setPromptKeyboardInteractionEnabled(this.isPromptEditorOpen);
     this.updateUserFlowUi();
     if (statusText) {
@@ -5724,6 +6312,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   dispose() {
+    window.removeEventListener('keydown', this.promptEditorKeyHandler);
+    this.speechInput?.dispose();
+    this.generationRequests.dispose();
+    this.captureState.dispose();
     this.removeInteractionHitPolicy?.();
     this.workspaceGestureOwners.clear();
     this.workspaceModeTransition = null;
