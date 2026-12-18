@@ -229,6 +229,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.generationRequests = new WorkspaceGenerationRequestState({
       prompt: getUrlParamString('prompt', ''),
     });
+    this.pendingGeneratedSelection = null;
     this.generationNoticeUnread = false;
     this.captureState = new WorkspaceCaptureState();
     this.currentJobId = null;
@@ -1130,10 +1131,17 @@ export class Sam3dWorkspaceScene extends xb.Script {
     });
     if (!this.baselineUiEnabled) {
       this.workspaceModeNavigationRow = userGrid.addRow({weight: 0.12}).element;
+      // Reserve the full button height even when the preview and retry row are visible.
+      Object.assign(this.workspaceModeNavigationRow.style, {height: 70, flexShrink: 0, flexGrow: 0});
       this.createWorkspaceModeNavigation(this.workspaceModeNavigationRow);
     }
 
     this.userFlowDetailRow = userGrid.addRow({weight: 0.16});
+    if (!this.baselineUiEnabled) {
+      Object.assign(this.userFlowDetailRow.element.style, {
+        height: 84, flexGrow: 0, flexShrink: 0, overflow: 'hidden',
+      });
+    }
     this.userFlowDetailText = this.userFlowDetailRow.addText({
       text: '',
       fontSizeDp: 18,
@@ -1497,7 +1505,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       const active = mode === this.userFlowMode;
       const label = mode[0].toUpperCase() + mode.slice(1);
       const unread = mode === 'generate' && this.generationNoticeUnread && !active;
-      const buttonLabel = unread ? `${label} •` : label;
+      const buttonLabel = unread ? `${label} *` : label;
       if (button.label !== buttonLabel) button.label = buttonLabel;
       const ariaLabel = active ? label + ', current mode' : unread ? `${label}, generation update` : label;
       const backgroundColor = active
@@ -2337,15 +2345,16 @@ export class Sam3dWorkspaceScene extends xb.Script {
     if (button.disabled !== disabled) button.disabled = disabled;
   }
 
-  getActiveAssetOrdinalText() {
+  getActiveAssetOrdinalText({includeId = true} = {}) {
     if (!this.workspaceState.assets.length || !this.activeAssetId) {
       return 'No active asset.';
     }
     const index = this.workspaceState.assets.findIndex(
       (asset) => asset.assetId === this.activeAssetId
     );
+    const suffix = includeId ? `: ${this.activeAssetId}` : '';
     return index >= 0
-      ? `Asset ${index + 1}/${this.workspaceState.assets.length}: ${this.activeAssetId}`
+      ? `Asset ${index + 1}/${this.workspaceState.assets.length}${suffix}`
       : `Active asset: ${this.activeAssetId}`;
   }
 
@@ -2362,7 +2371,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     const assetCount = this.workspaceState.assets.length;
     const hasAssets = assetCount > 0;
-    const activeAssetInfo = this.getActiveAssetOrdinalText();
+    const activeAssetInfo = this.getActiveAssetOrdinalText({includeId: false});
     const SLOT_PRIMARY_LEFT = 0;
     const SLOT_PRIMARY_RIGHT = 1;
     const SLOT_SECONDARY_LEFT = 4;
@@ -2414,10 +2423,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
       const speechLabel = speechPhase === 'starting' ? 'Starting…'
         : speechPhase === 'stopping' || speechPhase === 'cancelling' ? 'Finishing…'
           : this.isRecordingPrompt ? 'Stop listening' : 'Speak';
-      const speechPreview = speechPhase && speechPhase !== 'idle'
-        ? `\n${speechPhase === 'starting' ? 'Starting microphone…' : speechPhase === 'listening' ? 'Listening…' : 'Finishing transcription…'}${this.speechInput.interim ? `\n${this.speechInput.interim}` : ''}`
-        : '';
-      this.userFlowDetailText.text = `Prompt\n${this.currentPrompt.trim() ? this.currentPrompt : '(Describe the object in the reference image.)'}${speechPreview}`;
+      const listening = speechPhase && speechPhase !== 'idle';
+      const heading = !listening ? 'Prompt' : speechPhase === 'starting' ? 'Starting microphone…'
+        : speechPhase === 'listening' ? 'Listening…' : 'Finishing transcription…';
+      const preview = (listening && this.speechInput.interim) || this.currentPrompt;
+      this.userFlowDetailText.text = `${heading}\n${preview.trim()
+        ? truncatePromptPreview(preview, 86) : '(Describe the object in the reference image.)'}`;
       const sourceLabels = {
         'device-camera': 'Camera', scene: 'Rendered scene',
         'camera-overlay': 'Camera overlay', desktop: 'Test image', saved: 'Saved image',
@@ -3173,8 +3184,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
       })),
     };
 
-    await this.instantiateAssetRecord(duplicatedRecord);
-    this.setStatus('Duplicated ' + sourceRecord.assetId + ' as ' + duplicatedAssetId + '.');
+    const workspace = this.workspaceState;
+    const copy = await this.instantiateAssetRecord(duplicatedRecord, {
+      isCurrent: () => this.workspaceState === workspace && !this.captureState.isDisposed,
+    });
+    if (!copy) return;
+    this.setStatus('Asset duplicated. The copy is selected.');
   }
   deleteActiveAssetFromWorkspace() {
     const assetCount = this.workspaceState.assets.length;
@@ -3189,6 +3204,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.workspaceState.assets.findIndex((asset) => asset.assetId === deletedAssetId)
     );
 
+    if (this.generationRequests.request?.assetId === deletedAssetId) this.invalidateGenerationRequest();
     this.removeAssetInstance(deletedAssetId);
     this.workspaceState.assets = this.workspaceState.assets.filter(
       (asset) => asset.assetId !== deletedAssetId
@@ -3204,7 +3220,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.updateUserFlowUi();
       if (!this.debugUiEnabled) {
         this.enterGenerateMode();
-        this.setStatus('Removed ' + deletedAssetId + ' from the workspace. Generate mode is active again.');
+        this.setStatus('Last asset removed. Generate mode is active.');
       } else {
         this.setStatus('Removed ' + deletedAssetId + ' from the workspace.');
       }
@@ -3214,7 +3230,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const nextIndex = Math.min(deletedIndex, this.workspaceState.assets.length - 1);
     const nextAsset = this.workspaceState.assets[nextIndex] || this.workspaceState.assets[this.workspaceState.assets.length - 1];
     this.setActiveAsset(nextAsset.assetId);
-    this.setStatus('Removed ' + deletedAssetId + ' from the workspace. Active asset: ' + nextAsset.assetId + '.');
+    this.setStatus('Asset removed. ' + this.getActiveAssetOrdinalText({includeId: false}) + ' selected.');
   }
 
   updateActiveAssetTransformRecord() {
@@ -3917,11 +3933,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.applyWorkspaceInteractionPolicy();
     this.updateSelectionUi();
     this.updateUserFlowUi();
-    this.setStatus(
-      this.workspaceState.assets.length
-        ? 'Generate mode resumed. Record a new prompt to create another object.'
-        : 'Generate mode. Use push-to-talk to describe the object you want to generate.'
-    );
+    this.setStatus('');
   }
 
   shouldEnableTransformTools() {
@@ -3929,17 +3941,6 @@ export class Sam3dWorkspaceScene extends xb.Script {
       return this.isNanobanana3dMode();
     }
     return this.debugUiEnabled || ['generate', 'segment', 'compose'].includes(this.userFlowMode);
-  }
-
-  collectTransientTransformDriftAssetIds() {
-    const driftingAssetIds = [];
-    for (const assetRecord of this.workspaceState.assets) {
-      const previewModel = this.getAssetPreviewModel(assetRecord.assetId);
-      if (this.hasTransientPreviewTransform(previewModel)) {
-        driftingAssetIds.push(assetRecord.assetId);
-      }
-    }
-    return driftingAssetIds;
   }
 
   restorePersistentAssetTransforms() {
@@ -4708,55 +4709,29 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.setStatus('Segmentation reset cancelled.');
   }
 
-  async saveUserFlowWorkspaceOverwrite({createIfNeeded = false} = {}) {
-    if (!this.userFlowWorkspaceId) {
-      if (!createIfNeeded) {
-        this.setStatus('No session workspace exists yet. Finish generate mode first.');
-        return null;
+  async saveWorkspaceSnapshot(workspace) {
+    // Mock generation uses the full capture as its thumbnail. Store that data
+    // URL once in localStorage, even when several assets share the capture.
+    if (!this.apiClient.useBackend && workspace.lastScreenshotDataUrl) {
+      for (const asset of workspace.assets) {
+        if (asset.thumbnailUrl === workspace.lastScreenshotDataUrl) {
+          delete asset.thumbnailUrl;
+          asset.thumbnailFromCapture = true;
+        }
       }
+    }
+    return this.apiClient.saveWorkspace(workspace);
+  }
+
+  async saveUserFlowWorkspaceOverwrite() {
+    if (!this.userFlowWorkspaceId) {
       this.userFlowWorkspaceId = this.generateWorkspaceSnapshotId();
     }
 
     const workspace = this.buildWorkspaceSnapshot({useLiveTransforms: false});
     this.apiClient.workspaceId = this.userFlowWorkspaceId;
     this.refreshWorkspaceStatusText();
-    return await this.apiClient.saveWorkspace(workspace);
-  }
-
-  async saveUserFlowWorkspaceSelection() {
-    const driftingAssetIds = this.collectTransientTransformDriftAssetIds();
-    const saved = await this.saveUserFlowWorkspaceOverwrite({createIfNeeded: true});
-    if (!saved) {
-      return;
-    }
-    if (driftingAssetIds.length) {
-      console.warn(
-        'Selection workspace save ignored transient ModelViewer transforms for assets:',
-        driftingAssetIds
-      );
-      this.setStatus(
-        'Selection workspace saved. Ignored temporary ModelViewer pose on ' +
-          driftingAssetIds.length +
-          ' asset(s).'
-      );
-      return;
-    }
-    this.setStatus('Selection workspace saved.');
-  }
-
-  async loadUserFlowWorkspaceSelection() {
-    if (!this.userFlowWorkspaceId) {
-      this.setStatus('No saved workspace exists for this session yet.');
-      return;
-    }
-
-    this.apiClient.workspaceId = this.userFlowWorkspaceId;
-    this.refreshWorkspaceStatusText();
-    await this.loadWorkspace();
-    this.userFlowMode = 'segment';
-    this.applySegmentModeDefaults({preserveActive: true});
-    this.updateUserFlowUi();
-    this.setStatus('Latest saved selections restored for this session.');
+    return await this.saveWorkspaceSnapshot(workspace);
   }
 
   applySegmentModeDefaults({preserveActive = false} = {}) {
@@ -4813,6 +4788,14 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.setStatus('Wait for the current job to finish before switching modes.');
       return;
     }
+    if (this.isPromptEditorOpen) {
+      this.setStatus('Choose Done or Cancel before switching modes.');
+      return;
+    }
+    if (this.captureState.isCapturing) {
+      this.setStatus('Wait for capture to finish before switching modes.');
+      return;
+    }
     if (this.isRecordingPrompt || this.isKeyboardPromptCaptureActive ||
         this.userFlowAwaitingPromptConfirmation || this.userFlowPromptCapturePromise) {
       this.setStatus('Finish or cancel the current prompt before switching modes.');
@@ -4839,19 +4822,19 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.workspaceState === workspace && this.userFlowMode === transition.from &&
       !this.debugUiEnabled && workspace.assets.length > 0;
     try {
-      const saved = await this.saveUserFlowWorkspaceOverwrite({createIfNeeded: true});
+      const saved = await this.saveUserFlowWorkspaceOverwrite();
       if (!isCurrent()) return;
       if (!saved || saved.error) {
         this.setStatus('Could not save the workspace. Try switching modes again.');
         return;
       }
-      if (this.hasBlockingWorkspaceJob() || this.isRecordingPrompt || this.isKeyboardPromptCaptureActive ||
+      if (this.hasBlockingWorkspaceJob() || this.captureState.isCapturing || this.isPromptEditorOpen ||
+          this.isRecordingPrompt || this.isKeyboardPromptCaptureActive ||
           this.userFlowAwaitingPromptConfirmation || this.userFlowPromptCapturePromise) {
         this.setStatus('Finish the current prompt or job before switching modes.');
         return;
       }
       this.userFlowMode = mode;
-      if (this.isPromptEditorOpen) this.hidePromptEditor('Prompt editor closed.');
       this.hideUserFlowCapturePreview();
       if (mode === 'segment') {
         this.applySegmentModeDefaults({preserveActive: true});
@@ -4863,7 +4846,9 @@ export class Sam3dWorkspaceScene extends xb.Script {
       }
       this.updateUserFlowUi();
     } catch (error) {
-      if (isCurrent()) this.setStatus('Could not save the workspace. Try switching modes again.');
+      if (isCurrent()) this.setStatus(error?.name === 'QuotaExceededError'
+        ? 'Browser storage full. Workspace not saved. Free space and try again.'
+        : 'Could not save the workspace. Try switching modes again.');
       console.error('Workspace mode switch failed.', error);
     } finally {
       if (this.workspaceModeTransition === transition) {
@@ -4880,7 +4865,17 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }
 
     const restoredAssetIds = this.restorePersistentAssetTransforms();
-    await this.saveUserFlowWorkspaceOverwrite({createIfNeeded: true});
+    const workspace = this.workspaceState;
+    const isCurrent = () => workspace === this.workspaceState && !this.captureState.isDisposed;
+    try {
+      const saved = await this.saveUserFlowWorkspaceOverwrite();
+      if (!isCurrent()) return;
+      if (!saved || saved.error) throw new Error('Workspace save failed.');
+    } catch (error) {
+      if (isCurrent()) this.setStatus('Could not save. Composition was not submitted.');
+      console.error('Workspace save before composition failed.', error);
+      return;
+    }
     const workspaceId = this.userFlowWorkspaceId;
     if (restoredAssetIds.length) {
       console.warn(
@@ -4897,19 +4892,20 @@ export class Sam3dWorkspaceScene extends xb.Script {
           normalizeToDecoderGrid: false,
         },
       });
-      this.setStatus('Compose job queued for ' + workspaceId + ': ' + job.jobId);
+      if (!isCurrent()) return;
+      this.setStatus('Composition queued.');
       this.startPollingJob(job.jobId, {
         jobLabel: 'Compose',
         queueGroup: 'compose',
         itemLabel: 'Compose',
         runningVerb: 'composing',
         onCompleted: async (update) => {
-          await this.loadGeneratedAsset(update.asset, 'Composed');
+          const root = await this.loadGeneratedAsset(update.asset, 'Composed', {preserveDraft: true, isCurrent});
+          if (!root || !isCurrent()) return;
           this.userFlowMode = 'compose';
           this.applyComposeModeDefaults({preserveActive: true});
-          this.refreshAssetCatalog().catch((error) => {
-            console.warn('Failed to refresh asset catalog after compose.', error);
-          });
+          this.setStatus('Composition added to the workspace.');
+          void this.refreshAssetCatalog({quiet: true});
         },
         failedMessage: 'Compose failed.',
       });
@@ -5073,7 +5069,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       assetId: asset.assetId,
       latentHandle: asset.latentHandle || asset.assetId,
       glbUrl: asset.glbUrl,
-      thumbnailUrl: asset.thumbnailUrl || null,
+      thumbnailUrl: asset.thumbnailFromCapture ? parsed.workspace.lastScreenshotDataUrl : asset.thumbnailUrl || null,
       savedAt: parsed.savedAt || Date.now(),
       sourceType: 'workspace-local',
       hasLatents: true,
@@ -5085,13 +5081,13 @@ export class Sam3dWorkspaceScene extends xb.Script {
     }));
   }
 
-  async refreshAssetCatalog() {
-    this.setStatus('Refreshing asset catalog...');
+  async refreshAssetCatalog({quiet = false} = {}) {
+    if (!quiet) this.setStatus('Refreshing asset catalog...');
     try {
       this.catalogItems = await this.fetchAssetCatalogItems();
       this.catalogIndex = 0;
       this.refreshCatalogUi();
-      this.setStatus(
+      if (!quiet) this.setStatus(
         this.catalogItems.length
           ? `Loaded ${this.catalogItems.length} asset(s) into the catalog.`
           : 'Asset catalog is empty.'
@@ -5101,7 +5097,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       this.catalogItems = [];
       this.catalogIndex = 0;
       this.refreshCatalogUi();
-      this.setStatus('Asset catalog refresh failed.');
+      if (!quiet) this.setStatus('Asset catalog refresh failed.');
     }
   }
 
@@ -5286,7 +5282,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         itemLabel: 'Compose',
         runningVerb: 'composing',
         onCompleted: async (update) => {
-          await this.loadGeneratedAsset(update.asset, 'Composed');
+          await this.loadGeneratedAsset(update.asset, 'Composed', {preserveDraft: true});
           this.refreshAssetCatalog().catch((error) => {
             console.warn('Failed to refresh asset catalog after compose.', error);
           });
@@ -5342,7 +5338,11 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
   getGenerationFeedback() {
     const request = this.generationRequests.request;
-    if (!request) return {text: this.generationRequests.canSubmit ? 'Ready to generate.' : 'Capture an image and enter a prompt.'};
+    if (!request || (request.phase === 'complete' && !this.generationRequests.draftMatchesRequest)) {
+      if (!this.lastScreenshotDataUrl.trim()) return {text: 'Capture a reference image.'};
+      if (!this.currentPrompt.trim()) return {text: 'Speak or type a prompt.'};
+      return {text: 'Ready to generate.'};
+    }
     switch (request.phase) {
       case 'submitting': return {text: 'Submitting request…'};
       case 'waiting': return {
@@ -5350,7 +5350,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         action: 'Stop waiting',
       };
       case 'loading': return {text: 'Loading the generated asset…'};
-      case 'complete': return {text: 'Asset added to the workspace.'};
+      case 'complete': return {text: 'Asset added. Choose Segment or Compose to edit.'};
       case 'stopped': return {text: 'Stopped waiting. The backend job may still run.', action: 'Resume waiting'};
       case 'failed': {
         if (request.failureStage === 'polling') {
@@ -5488,11 +5488,24 @@ export class Sam3dWorkspaceScene extends xb.Script {
       });
       if (!this.generationRequests.isCurrent(id)) return;
       if (!root) throw new Error('The asset could not be loaded.');
-      if (this.generationRequests.complete(id, asset.assetId)) this.refreshGenerationFeedback(true);
+      if (this.generationRequests.complete(id, asset.assetId)) {
+        this.pendingGeneratedSelection = asset.assetId;
+        this.selectGeneratedAssetWhenIdle();
+        this.refreshGenerationFeedback(true);
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (this.generationRequests.fail(id, 'loading', message)) this.refreshGenerationFeedback(true);
     }
+  }
+
+  selectGeneratedAssetWhenIdle() {
+    const id = this.pendingGeneratedSelection;
+    if (!id || this.hasActiveWorkspaceGesture() || this.assetChooser?.group ||
+        this.assetInteractionController?.selectionCandidates.size ||
+        this.assetToolbox?.interactingSources.size || this.workspaceModeTransition) return;
+    this.pendingGeneratedSelection = null;
+    if (this.getAssetRoot(id)) this.setActiveAsset(id);
   }
 
   getJobGroupState(groupKey) {
@@ -5768,7 +5781,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     try {
       await previewModel.load(assetRecord.glbUrl);
     } catch (error) {
-      if (isCurrent) discardPendingModel();
+      discardPendingModel();
       throw error;
     }
     if (isCurrent && !isCurrent()) {
@@ -5800,6 +5813,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     this.assignSelectionNodePaths(previewModel);
 
+    // A background result can arrive after Segment applied its entry defaults.
+    // Initialize it before registration so the current chooser/stroke stays intact.
+    if (preserveInteraction && this.userFlowMode === 'segment' && !assetRecord.selections?.length) {
+      assetRecord.viewMode = 'kept-only';
+      this.segmentPreviewInitialized.add(authoredRoot);
+    }
     this.assetInstances.set(assetRecord.assetId, authoredRoot);
     this.assetPreviewModels.set(assetRecord.assetId, previewModel);
     this.assetInteractionController?.registerAsset(
@@ -5911,7 +5930,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const workspace = this.buildWorkspaceSnapshot();
     this.apiClient.workspaceId = this.generateWorkspaceSnapshotId();
     this.refreshWorkspaceStatusText();
-    const saved = await this.apiClient.saveWorkspace(workspace);
+    const saved = await this.saveWorkspaceSnapshot(workspace);
     this.refreshWorkspaceCatalog().catch((error) => {
       console.warn('Failed to refresh workspace catalog after save.', error);
     });
@@ -5947,20 +5966,20 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.clearAssetInstances();
     this.workspaceState = {
       sessionId: saved.workspace.sessionId || this.sessionId,
-      prompt: saved.workspace.prompt || this.currentPrompt,
+      prompt: saved.workspace.prompt ?? this.currentPrompt,
       lastScreenshotDataUrl: saved.workspace.lastScreenshotDataUrl || '',
       assets: [],
     };
     this.activeAssetId = null;
 
     this.currentPrompt = this.workspaceState.prompt;
-    this.refreshPromptText();
     this.refreshWorkspaceStatusText();
     if (this.promptKeyboard) {
       this.promptKeyboard.setValue(this.currentPrompt);
     }
 
     this.lastScreenshotDataUrl = this.workspaceState.lastScreenshotDataUrl;
+    this.refreshPromptText();
     loadImageIfChanged(this.previewImage, this.lastScreenshotDataUrl || '');
     if (this.userFlowPreviewImage) {
       loadImageIfChanged(this.userFlowPreviewImage, this.lastScreenshotDataUrl || '');
@@ -5973,7 +5992,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         latentHandle: savedAsset.latentHandle,
         glbUrl: savedAsset.glbUrl,
         prompt: savedAsset.prompt,
-        thumbnailUrl: savedAsset.thumbnailUrl,
+        thumbnailUrl: savedAsset.thumbnailFromCapture ? this.lastScreenshotDataUrl : savedAsset.thumbnailUrl,
         transformMatrix: normalizeTransformMatrix(savedAsset),
         selections: savedAsset.selections || [],
         viewMode: savedAsset.viewMode || 'full',
@@ -6000,8 +6019,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
   }
 
   invalidateGenerationRequest() {
+    this.pendingGeneratedSelection = null;
     const jobId = this.generationRequests.request?.jobId;
-    if (jobId) {
+    this.generationNoticeUnread = false;
+    if (jobId && this.activeJobs.get(jobId)?.queueGroup === 'generation') {
       this.activeJobs.delete(jobId);
       this.resetJobGroupStateIfIdle('generation');
       this.syncCurrentJobId();
@@ -6291,6 +6312,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
         this.releaseWorkspaceSource(controller);
       }
     }
+    if (this.pendingGeneratedSelection) this.selectGeneratedAssetWhenIdle();
     this.updateToolboxPlacement(frame, _time);
     this.assetInteractionController?.updatePendingSelections((controller, pending) =>
       isSourceAvailable(controller) && (!pending.nearField || !!this.getNearFieldPoint(controller))

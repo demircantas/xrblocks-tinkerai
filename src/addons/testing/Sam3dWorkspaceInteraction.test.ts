@@ -311,7 +311,96 @@ describe('workspace generation request integration', () => {
     expect(scene.getAssetRecord('new').thumbnailUrl).toBe('submitted image');
   });
 
-  it('allows editing modes while waiting and adds the result without changing selection or cancelling interaction', async () => {
+  it('keeps a submitted request across XR reentry and clears its notice on workspace replacement', async () => {
+    const {scene} = makeInteractionScene();
+    addModeNavigation(scene);
+    scene.currentPrompt = 'first draft';
+    scene.lastScreenshotDataUrl = 'reference';
+    const submit = Promise.withResolvers<{jobId: string}>();
+    vi.spyOn(scene.apiClient, 'createGenerationJob').mockReturnValue(submit.promise);
+    vi.spyOn(scene, 'saveUserFlowWorkspaceOverwrite').mockResolvedValue({});
+    vi.spyOn(scene, 'scheduleJobPoll').mockImplementation(() => {});
+    const generating = scene.generateAsset();
+    scene.currentPrompt = 'next draft';
+    await scene.switchWorkspaceMode('compose');
+    scene.onXRSessionEnded();
+    scene.onXRSessionStarted();
+    submit.resolve({jobId: 'job'});
+    await generating;
+    expect(scene.generationRequests.request.snapshot.prompt).toBe('first draft');
+    expect(scene.currentPrompt).toBe('next draft');
+    expect(scene.userFlowMode).toBe('compose');
+    vi.spyOn(scene.apiClient, 'listJobs').mockResolvedValue({items: []});
+    vi.spyOn(scene.apiClient, 'getJob').mockResolvedValue({status: 'failed', error: 'offline'});
+    await scene.pollTrackedJobs();
+    expect(scene.workspaceModeButtons.get('generate').label).toContain('*');
+    vi.spyOn(scene.apiClient, 'loadWorkspace').mockResolvedValue({
+      workspace: {assets: [], prompt: '', lastScreenshotDataUrl: 'saved'},
+    });
+    await scene.loadWorkspace();
+    scene.updateWorkspaceModeNavigation();
+    expect(scene.workspaceModeButtons.get('generate').label).toBe('Generate');
+    expect(scene.generationRequests.request).toBeNull();
+    expect(scene.currentPrompt).toBe('');
+    expect(scene.getGenerationFeedback().text).toContain('type a prompt');
+  });
+
+  it('keeps unfinished prompt edits and captures in Generate until review is finished', async () => {
+    const {scene} = makeInteractionScene();
+    const save = vi.spyOn(scene, 'saveUserFlowWorkspaceOverwrite').mockResolvedValue({});
+    scene.isPromptEditorOpen = true;
+    scene.promptEditDraft = 'unfinished';
+    await scene.switchWorkspaceMode('segment');
+    expect(scene.promptEditDraft).toBe('unfinished');
+    scene.isPromptEditorOpen = false;
+    const capture = scene.captureState.begin();
+    await scene.switchWorkspaceMode('compose');
+    expect(save).not.toHaveBeenCalled();
+    scene.captureState.fail(capture, 'unavailable');
+    await scene.switchWorkspaceMode('segment');
+    expect(scene.userFlowMode).toBe('segment');
+  });
+
+  it('does not submit composition on a rejected or unsuccessful save', async () => {
+    const {scene} = makeInteractionScene();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(scene, 'saveUserFlowWorkspaceOverwrite')
+      .mockRejectedValueOnce(new Error('storage full')).mockResolvedValueOnce({error: 'failed'});
+    const submit = vi.spyOn(scene.apiClient, 'createComposeJob');
+    await scene.composeUserFlowWorkspace();
+    await scene.composeUserFlowWorkspace();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('removes the pending preview after a failed ordinary model load', async () => {
+    const {scene} = generationScene();
+    vi.spyOn(ModelViewer.prototype, 'load').mockRejectedValueOnce(new Error('bad model'));
+    await expect(scene.instantiateAssetRecord({assetId: 'bad', glbUrl: 'bad.glb'})).rejects.toThrow('bad model');
+    expect(scene.children.some(child => child.userData.assetId === 'bad')).toBe(false);
+  });
+
+  it('selects each new result immediately when idle and keeps the full submitted prompt', async () => {
+    const scene = new Sam3dWorkspaceScene();
+    scene.createWorkspaceUI();
+    scene.setDebugPanelVisibility(false);
+    const prompt = 'A very detailed blue vase with flowers.\n'.repeat(12);
+    scene.currentPrompt = prompt;
+    scene.lastScreenshotDataUrl = 'image';
+    scene.updateUserFlowUi();
+    expect(scene.userFlowDetailText.text.length).toBeLessThan(100);
+    expect(scene.userFlowDetailText.text).toMatch(/\.\.\.$/);
+    expect(scene.workspaceModeNavigationRow.style.flexShrink).toBe(0);
+    for (const assetId of ['first', 'second']) {
+      const request = scene.generationRequests.beginSubmission();
+      expect(request.snapshot.prompt).toBe(prompt.trim());
+      scene.generationRequests.markWaiting(request.id, assetId);
+      scene.generationRequests.markLoading(request.id);
+      await scene.loadGenerationResult(request.id, request.snapshot, {assetId, glbUrl: assetId + '.glb'});
+      expect(scene.activeAssetId).toBe(assetId);
+    }
+  });
+
+  it('selects the latest result after an active paint stroke ends without cancelling it', async () => {
     const {scene} = makeInteractionScene();
     scene.createSelectionController();
     scene.syncSelectionController();
@@ -327,6 +416,7 @@ describe('workspace generation request integration', () => {
     expect(scene.userFlowMode).toBe('segment');
     scene.isSelectionMode = true;
     scene.selectionController.setDrawMode(true);
+    scene.selectionController.isPinching = true;
     const cancelStroke = vi.spyOn(scene.selectionController, 'cancelStroke');
     const select = vi.spyOn(scene, 'setActiveAsset');
     const policy = vi.spyOn(scene, 'applyWorkspaceInteractionPolicy');
@@ -337,9 +427,15 @@ describe('workspace generation request integration', () => {
     expect(scene.activeAssetId).toBe('mug');
     expect(scene.isSelectionMode).toBe(true);
     expect(scene.getAssetRoot('new')).toBeTruthy();
+    expect(scene.getAssetRecord('new').viewMode).toBe('kept-only');
     expect(select).not.toHaveBeenCalled();
     expect(cancelStroke).not.toHaveBeenCalled();
     expect(policy).not.toHaveBeenCalled();
+    scene.selectionController.isPinching = false;
+    scene.update();
+    expect(scene.activeAssetId).toBe('new');
+    expect(scene.selectionController.activeAssetId).toBe('new');
+    expect(scene.pendingGeneratedSelection).toBeNull();
     scene.selectionController.dispose();
   });
 });
@@ -2573,13 +2669,25 @@ describe('SAM3D workspace gesture routing', () => {
       end(left);
       const pose = asset.root.matrix.toArray();
 
+      const capture = 'data:image/png;base64,shared';
+      scene.lastScreenshotDataUrl = capture;
+      scene.getAssetRecord('mug').thumbnailUrl = capture;
+      scene.getAssetRecord('other').thumbnailUrl = 'other.png';
       scene.userFlowMode = 'segment';
       scene.setActiveAsset('other');
       await scene.switchWorkspaceMode('compose');
+      expect(localStorage.getItem(storage)!.split(capture)).toHaveLength(2);
+      const status = vi.spyOn(scene, 'setStatus');
+      await scene.refreshAssetCatalog({quiet: true});
+      expect(status).not.toHaveBeenCalled();
+      expect(scene.catalogItems.map(item => item.thumbnailUrl)).toEqual([capture, 'other.png']);
+      expect(scene.getAssetRecord('mug').thumbnailUrl).toBe(capture);
       expect(scene.activeAssetId).toBe('other');
       expect(scene.userFlowMode).toBe('compose');
 
       await scene.loadWorkspace();
+      expect(scene.getAssetRecord('mug').thumbnailUrl).toBe(capture);
+      expect(scene.getAssetRecord('other').thumbnailUrl).toBe('other.png');
       const restored = scene.getAssetRoot('mug');
       expect(restored).not.toBe(asset.root);
       expect(restored).toBeTruthy();

@@ -1,18 +1,33 @@
 # SAM3D Workspace Sample
 
-Phase-1 scaffold for the SAM3D XR workflow described in
-[`docs/sam3d-xr-strategy.md`](../../docs/sam3d-xr-strategy.md).
+The workspace combines reference capture, generation, segmentation and
+multi-asset composition. See the [XR strategy](../../docs/sam3d-xr-strategy.md)
+for background.
 
-## Current Scope
+## Workspace flow
 
-This sample is intentionally narrow. It validates:
+1. In **Generate**, capture an image, speak or edit a prompt, then review
+   both before choosing **Generate**. The panel shortens long prompts for
+   display. The editor and request retain the full text. For a desktop mock, open
+   [the test image flow](http://localhost:8080/samples/sam3d_workspace/?useDesktopGeminiCapture=true)
+   and choose **Load test image**.
+2. While a request runs, edit the next draft or switch to **Segment** or
+   **Compose** if an asset is available. An asterisk on Generate signals
+   an update. **Stop waiting** pauses local polling only. Resume polling
+   or retry loading to reuse an existing result. A new submission replaces
+   the tracked request. The newest generated asset is selected automatically
+   once any active gesture, chooser or mode transition finishes.
+3. In **Segment**, select an asset and choose **Paint**. Use **Keep** and
+   **Drop**, compare Full and Kept views, and undo or redo edits per asset.
+   Reset requires confirmation. Return to **Select** to change targets.
+4. In **Compose**, arrange or duplicate assets and choose **Compose Workspace**.
+   The local mock returns a sample model.
 
-- screenshot capture from XR,
-- prompt capture through speech recognition,
-- visible microphone capability diagnostics,
-- a job-based generation flow,
-- loading a returned model into an editable `ModelViewer`,
-- and save/load of a single asset record.
+Entering Segment or Compose saves a snapshot. Assets that arrive later are
+included on the next save. Reload restores the saved draft, transforms, masks
+and views. Undo history and in-flight requests are session state. The local
+mock uses one browser storage slot and shares identical capture and thumbnail
+data within a snapshot. Large distinct images can still exceed storage limits.
 
 ## Modes
 
@@ -101,6 +116,13 @@ Workspace model viewers load with autoplay disabled, including the cat.
 Animation support remains available to other XR Blocks viewers.
 
 ### Headset validation
+
+- Review camera capture, scene fallback, retake, speech, and keyboard edits.
+  Check that Done keeps changes and Cancel discards only the current edit.
+- Generate a second asset while painting the first. Check selection, the
+  Generate notification, and undo/redo after arrival and XR exit/reentry.
+- Compare Full and Kept views, cancel and confirm reset, undo reset, then
+  duplicate and remove a copy in Compose. Check the original after reload.
 
 - Aim just beside a small or segmented asset and confirm its hover and click
   agree. Confirm a single candidate selects directly and a short pinch opens
