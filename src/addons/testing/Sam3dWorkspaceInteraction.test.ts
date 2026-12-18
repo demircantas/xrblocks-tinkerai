@@ -22,6 +22,7 @@ vi.mock('xrblocks', async () => ({
   Script: THREE.Group,
   UIText: (await import('../../ui/components/UIText.js')).UIText,
   UIButton: (await import('../../ui/components/UIButton.js')).UIButton,
+  UISlider: (await import('../../ui/components/UISlider.js')).UISlider,
   UIImage: THREE.Group,
   UIPanel: (await import('../../ui/components/UIPanel.js')).UIPanel,
   UICard: (await import('../../ui/components/UICard.js')).UICard,
@@ -43,6 +44,9 @@ vi.mock('xrblocks', async () => ({
 vi.mock('xrblocks/addons/virtualkeyboard/Keyboard.js', () => ({Keyboard: THREE.Group}));
 
 import {UICard} from '../../ui/components/UICard.js';
+import {createUIBackend} from '../../ui/internal/UIKitBackend.js';
+import {ui} from '../../ui/UI.js';
+import {getSemanticControl, type SemanticControlInput} from '../../interaction/SemanticControl.js';
 import {Reticle} from '../../interaction/reticle/Reticle.js';
 import {ControllerRayVisual} from '../../input/components/ControllerRayVisual.js';
 import {Sam3dWorkspaceScene} from '../../../samples/sam3d_workspace/Sam3dWorkspaceScene.js';
@@ -297,23 +301,34 @@ describe('SAM3D workspace gesture routing', () => {
     release();
     expect(scene.isSelectionMode).toBe(false);
     expect(toolbox.title.text).toBe('Asset 2 / 2');
-    expect(toolbox.buttons.get('paintMode').style.display).toBe('none');
+    expect(toolbox.buttons.get('select').ariaLabel).toBe('Select, active');
+    expect(toolbox.buttons.get('keep').style.display).toBe('none');
+    expect(toolbox.radiusSlider.disabled).toBe(true);
     press('paint')();
     expect(scene.isSelectionMode).toBe(true);
-    expect(toolbox.buttons.get('paintMode').style.display).toBe('flex');
-    press('paintMode')();
+    expect(toolbox.buttons.get('paint').ariaLabel).toBe('Paint, active');
+    expect(toolbox.buttons.get('keep').style.display).toBe('flex');
+    expect(toolbox.radiusSlider.disabled).toBe(false);
+    press('paint')();
+    expect(scene.isSelectionMode).toBe(true);
+    press('keep')();
     expect(scene.selectionController.getPaintMode()).toBe('keep');
-    expect(toolbox.buttons.get('paintMode').label).toBe('Keep');
-    expect(toolbox.buttons.get('paintMode').style.backgroundColor).toBe('#16a34a');
-    press('paintMode')();
+    expect(toolbox.buttons.get('keep').ariaLabel).toBe('+ Keep, active');
+    expect(toolbox.buttons.get('keep').style.backgroundColor).toBe('#16a34a');
+    press('drop')();
     expect(scene.selectionController.getPaintMode()).toBe('discard');
-    expect(toolbox.buttons.get('paintMode').label).toBe('Drop');
-    expect(toolbox.buttons.get('paintMode').style.backgroundColor).toBe('#dc2626');
+    expect(toolbox.buttons.get('drop').style.backgroundColor).toBe('#dc2626');
+    press('select')();
+    expect(scene.isSelectionMode).toBe(false);
+    expect(toolbox.radiusSlider.disabled).toBe(true);
+    expect(toolbox.buttons.get('chooseAsset').style.display).toBe('flex');
+    press('paint')();
 
     const remove = vi.spyOn(scene, 'deleteActiveAssetFromWorkspace').mockImplementation(() => {});
     expect(toolbox.buttons.has('more')).toBe(false);
     expect(toolbox.buttons.get('preview').style.display).toBe('flex');
-    expect(toolbox.buttons.get('hand').style.display).toBe('flex');
+    expect(toolbox.buttons.get('hand').style.display).toBe('none');
+    expect(toolbox.buttons.get('chooseAsset').style.display).toBe('none');
     expect(toolbox.buttons.get('delete').style.display).toBe('flex');
     press('delete')();
     expect(toolbox.title.text).toBe('Delete Asset 2 / 2?');
@@ -787,7 +802,7 @@ describe('SAM3D workspace gesture routing', () => {
     expect(scene.activeAssetId).toBe('other');
   });
 
-  it('paints the active front asset when other assets are out of aim', () => {
+  it('does not query or highlight asset selection while painting', () => {
     const {scene, left, start, end} = makeInteractionScene();
     const picker = scene.assetInteractionController;
     scene.getAssetPreviewModel('other').position.x = 1;
@@ -804,11 +819,15 @@ describe('SAM3D workspace gesture routing', () => {
     expect(paint.onSelectStart).toHaveBeenCalledOnce();
     expect(paint.onSelectEnd).toHaveBeenCalledOnce();
     expect(scene.activeAssetId).toBe('mug');
+    const hover = vi.spyOn(picker, 'updateHover');
+    const begin = vi.spyOn(picker, 'beginSelection');
     scene.updateAssetHover();
-    expect(picker.getHoveredAssetId(left)).toBe('mug');
+    expect(hover).not.toHaveBeenCalled();
+    expect(picker.getHoveredAssetId(left)).toBeNull();
+    expect(begin).not.toHaveBeenCalled();
   });
 
-  it('uses the chooser for short, stationary pinches in Paint mode', () => {
+  it('treats a stationary pinch on the active asset as a paint stroke', () => {
     const {scene, left, start, end} = makeInteractionScene();
     const picker = scene.assetInteractionController;
     const paint = {
@@ -818,27 +837,17 @@ describe('SAM3D workspace gesture routing', () => {
     scene.selectionController = paint;
     scene.isSelectionMode = true;
     left.position.set(0, 0, 0);
-    vi.spyOn(scene, 'getNearFieldPoint').mockReturnValue(null);
-    const onSelect = vi.fn();
-    picker.onSelect = onSelect;
     scene.updateAssetHover();
-    expect(picker.getHoveredAssetId(left)).toBe('mug');
+    expect(picker.getHoveredAssetId(left)).toBeNull();
     start(left);
     end(left);
-    expect(paint.cancelStroke).toHaveBeenCalledOnce();
-    expect(paint.onSelectEnd).not.toHaveBeenCalled();
-    expect(scene.assetChooser.group).toBeTruthy();
-    expect(onSelect).not.toHaveBeenCalled();
-    const tile = scene.assetChooser.targets[1];
-    const direction = tile.getWorldPosition(new THREE.Vector3()).normalize();
-    left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
-    start(left);
-    end(left);
+    expect(paint.onSelectStart).toHaveBeenCalledOnce();
+    expect(paint.onSelectEnd).toHaveBeenCalledOnce();
+    expect(picker.selectionCandidates.size).toBe(0);
     expect(scene.assetChooser.group).toBeNull();
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith('other');
   });
 
-  it('paints on a held pinch after the chooser click expires', () => {
+  it.each(['another asset', 'overlapping assets', 'empty space'])('routes a pinch toward %s only to paint', (target) => {
     const {scene, left, start, end} = makeInteractionScene();
     const picker = scene.assetInteractionController;
     const paint = {
@@ -846,33 +855,341 @@ describe('SAM3D workspace gesture routing', () => {
       strokeWorldPoints: [new THREE.Vector3()],
     };
     scene.selectionController = paint;
-    left.position.set(0, 0, 0);
-    let now = 100;
-    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    scene.isSelectionMode = true;
+    if (target !== 'empty space') picker.hoveredByController.set(left, 'other');
+    if (target === 'overlapping assets') {
+      picker.hoverHitsByController.set(left, {choices: [{assetId: 'mug'}, {assetId: 'other'}]});
+    }
+    const begin = vi.spyOn(picker, 'beginSelection');
+    const select = vi.spyOn(picker, 'endSelection');
     start(left);
-    now += picker.clickDurationMs + 1;
-    picker.updatePendingSelections();
     end(left);
+    expect(begin).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+    expect(paint.onSelectStart).toHaveBeenCalledOnce();
     expect(paint.onSelectEnd).toHaveBeenCalledOnce();
     expect(scene.assetChooser.group).toBeNull();
     expect(scene.activeAssetId).toBe('mug');
   });
 
-  it('cancels a provisional Paint mode pinch when the asset view changes', () => {
+  it.each([false, true])('opens the toolbox chooser only in Select (paint=%s)', (painting) => {
+    const {scene, left, start, end} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    const brush = scene.selectionController;
+    const path = brush.meshes[0].userData.selectionNodePath;
+    brush.applySelections([{nodePath: path, vertexIndices: [0, 1, 2]}]);
+    scene.setActiveAsset('other');
+    brush.applySelections([{nodePath: brush.meshes[0].userData.selectionNodePath, vertexIndices: [3, 4]}]);
+    scene.setActiveAsset('mug');
+    scene.userFlowMode = 'segment';
+    scene.isSelectionMode = painting;
+    brush.setDrawMode(painting);
+    scene.syncTransformGizmo();
+    scene.assetToolbox = new WorkspaceAssetToolbox((action: string, id: string) =>
+      scene.handleAssetToolboxAction(action, id));
+    scene.assetToolboxCard = scene.assetToolbox.card;
+    scene.add(scene.assetToolbox.card);
+    scene.updateAssetToolbox();
+    const masks = structuredClone(scene.workspaceState.assets.map((asset: {selections: unknown}) => asset.selections));
+    left.position.set(0, 0, 0);
+    if (painting) {
+      start(left);
+      expect(brush.isPinching).toBe(true);
+    }
+    scene.assetToolbox.activate('chooseAsset');
+    if (painting) {
+      expect(scene.assetToolbox.buttons.get('chooseAsset').style.display).toBe('none');
+      expect(scene.assetChooser.group).toBeNull();
+      expect(scene.openWorkspaceAssetChooser(['mug', 'other'],
+        new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, 0, -1)))).toBe(false);
+      expect(brush.isPinching).toBe(true);
+      brush.cancelStroke();
+      end(left);
+      expect(scene.activeAssetId).toBe('mug');
+      expect(scene.workspaceState.assets.map((asset: {selections: unknown}) => asset.selections)).toEqual(masks);
+      scene.assetToolbox.dispose();
+      brush.dispose();
+      return;
+    }
+    expect(scene.assetChooser.group).toBeTruthy();
+    expect(brush.isPinching).toBe(false);
+    const tile = scene.assetChooser.targets[1];
+    const direction = tile.getWorldPosition(new THREE.Vector3()).normalize();
+    left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+    start(left);
+    end(left);
+    expect(scene.activeAssetId).toBe('other');
+    expect(scene.isSelectionMode).toBe(painting);
+    expect(brush.getDrawMode()).toBe(painting);
+    expect(scene.workspaceState.assets.map((asset: {selections: unknown}) => asset.selections)).toEqual(masks);
+    scene.assetToolbox.dispose();
+    scene.assetChooser.close();
+    brush.dispose();
+  });
+
+  it('commits a stationary spatial dab only to the active asset', () => {
+    const {scene, asset, left, start, end} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    scene.isSelectionMode = true;
+    scene.selectionController.setDrawMode(true);
+    scene.syncTransformGizmo();
+    const xr = vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const vertex = new THREE.Vector3().fromBufferAttribute(asset.mesh.geometry.attributes.position, 0);
+    asset.mesh.localToWorld(vertex);
+    left.position.copy(vertex);
+    const otherBefore = structuredClone(scene.getAssetRecord('other').selections || []);
+    const select = vi.spyOn(scene.assetInteractionController, 'select');
+    start(left);
+    end(left);
+    expect(scene.selectionController.getSelectionCount()).toBeLessThan(scene.selectionController.totalVertexCount);
+    expect(scene.getAssetRecord('mug').selections.length).toBeGreaterThan(0);
+    expect(scene.getAssetRecord('other').selections || []).toEqual(otherBefore);
+    expect(select).not.toHaveBeenCalled();
+    xr.mockRestore();
+    scene.selectionController.dispose();
+  });
+
+  it('updates the brush live, restores a canceled drag and never edits the mask during adjustment', () => {
+    const {scene, left, right, start, end} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    const brush = scene.selectionController;
+    scene.userFlowMode = 'segment';
+    scene.assetToolbox = new WorkspaceAssetToolbox(
+      () => {},
+      (radius: number) => brush.setBrushRadius(radius)
+    );
+    scene.toggleSculptMode();
+    scene.updateAssetToolbox();
+    const toolbox = scene.assetToolbox;
+    const slider = toolbox.radiusSlider;
+    const semantic = getSemanticControl(slider)!;
+    const event = {source: {controller: left}, stopPropagation() {}, stopGlobalPropagation() {}};
+    const input = (x: number) => ({
+      source: {controller: left, type: 'hand-ray', handedness: 'left'},
+      point: new THREE.Vector3(),
+      uv: new THREE.Vector2(x, 0.5),
+    } as SemanticControlInput);
+    brush.ensureIdlePreviewResources();
+    const resizeBounds = vi.spyOn(brush, 'updateSculptBounds');
+    const maskEdit = vi.spyOn(brush, 'applyStrokeToSelection');
+    expect(slider.value).toBe(0.08);
+
+    slider.onObjectSelectStart(event);
+    semantic.begin!(input(0));
+    expect(brush.getBrushRadius()).toBe(0.01);
+    expect(toolbox.interactingSources.has(left)).toBe(true);
+    start(right);
+    expect(brush.isPinching).toBe(false);
+    semantic.update!(input(0.5));
+    expect(brush.getBrushRadius()).toBe(0.055);
+    expect(brush.idlePreviewMeshes[0].scale.x).toBe(0.055);
+    expect(toolbox.radiusLabel.text).toBe('Radius 5.5 cm');
+    end(right);
+    semantic.cancel!();
+    slider.onObjectSelectEnd(event);
+    expect(brush.getBrushRadius()).toBe(0.08);
+    expect(toolbox.radiusLabel.text).toBe('Radius 8.0 cm');
+    expect(toolbox.interactingSources.has(left)).toBe(false);
+
+    slider.onObjectSelectStart(event);
+    semantic.begin!(input(1));
+    semantic.complete!();
+    slider.onObjectSelectEnd(event);
+    expect(brush.getBrushRadius()).toBe(0.1);
+    expect(slider.value).toBe(0.1);
+    expect(resizeBounds).not.toHaveBeenCalled();
+    expect(maskEdit).not.toHaveBeenCalled();
+    toolbox.dispose();
+    brush.dispose();
+  });
+
+  it('keeps the dedicated mode buttons the same size in Select and Paint', async () => {
+    const toolbox = new WorkspaceAssetToolbox(() => {});
+    const state = {
+      assetId: 'mug', assetLabel: 'Asset 12 / 12', mode: 'segment', paintEnabled: false,
+      paintMode: 'discard', brushRadius: 0.1, viewMode: 'kept-only',
+      visible: true, interactive: true, canChooseAsset: true, chooserOpen: false,
+    };
+    toolbox.update(state);
+    const select = toolbox.buttons.get('select');
+    const paint = toolbox.buttons.get('paint');
+    expect(select.parent.children).toEqual([select, paint]);
+    const backend = createUIBackend();
+    const mount = backend.createMount(toolbox.card);
+    try {
+      const viewport = {width: 800, height: 600};
+      let mappings = mount.commit(ui.theme, viewport, 0);
+      const sizeOf = (button: typeof select) =>
+        mappings?.find(({logical}) => logical === button)?.physical.size.peek();
+      const validateVisible = () => {
+        expect(mount.validate().filter(({element}) => element?.visible !== false)).toEqual([]);
+      };
+      await vi.waitFor(() => {
+        mount.update(0.016);
+        expect(sizeOf(select)?.[1]).toBe(36);
+        expect(sizeOf(paint)).toEqual(sizeOf(select));
+        validateVisible();
+      });
+      const selectSize = sizeOf(select)?.slice();
+      expect(select.ariaLabel).toBe('Select, active');
+
+      toolbox.update({...state, paintEnabled: true});
+      mappings = mount.commit(ui.theme, viewport, 0) ?? mappings;
+      const physicalSlider = mappings?.find(({logical}) => logical === toolbox.radiusSlider)?.physical;
+      await vi.waitFor(() => {
+        mount.update(0.016);
+        expect(sizeOf(select)).toEqual(selectSize);
+        expect(sizeOf(paint)).toEqual(selectSize);
+        expect(physicalSlider?.size.peek()?.[0]).toBeGreaterThan(200);
+        expect(physicalSlider?.size.peek()?.[1]).toBe(36);
+        validateVisible();
+      });
+      expect(paint.ariaLabel).toBe('Paint, active');
+      expect(toolbox.card.size).toMatchObject({width: 0.42, height: 0.24});
+    } finally {
+      mount.dispose();
+      backend.dispose();
+      toolbox.dispose();
+    }
+  });
+
+  it('cancels pending selection on entering Paint and restores selection in Select', () => {
+    const {scene, left, start, end} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    scene.userFlowMode = 'segment';
+    const picker = scene.assetInteractionController;
+    picker.hoveredByController.set(left, 'other');
+    start(left);
+    expect(picker.selectionCandidates.has(left)).toBe(true);
+    scene.toggleSculptMode();
+    expect(picker.selectionCandidates.size).toBe(0);
+    expect(picker.getHoveredAssetId(left)).toBeNull();
+    end(left);
+    expect(scene.activeAssetId).toBe('mug');
+    scene.toggleSculptMode();
+    picker.hoveredByController.set(left, 'other');
+    start(left);
+    end(left);
+    expect(scene.activeAssetId).toBe('other');
+    scene.selectionController.dispose();
+  });
+
+  it('continues and commits a stroke when its pointer crosses UI', () => {
+    const {scene, left, start} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    scene.isSelectionMode = true;
+    scene.selectionController.setDrawMode(true);
+    scene.syncTransformGizmo();
+    left.position.set(0, 0, 0);
+    const panel = new THREE.Group();
+    panel.userData.isWorkspaceUiRoot = true;
+    const apply = vi.spyOn(scene.selectionController, 'applyStrokeToSelection');
+    const selecting = vi.spyOn(scene.selectionController, 'onSelecting');
+    scene.onSelectStart({source: {controller: left}, surface: panel});
+    expect(scene.selectionController.isPinching).toBe(false);
+    scene.onSelectEnd({source: {controller: left}, surface: panel, reason: 'released'});
+    start(left);
+    expect(scene.selectionController.isPinching).toBe(true);
+    scene.onSelecting({source: {controller: left}, surface: panel});
+    expect(selecting).toHaveBeenCalledOnce();
+    expect(scene.selectionController.isPinching).toBe(true);
+    scene.onSelectEnd({source: {controller: left}, surface: panel, reason: 'released'});
+    expect(apply).toHaveBeenCalledOnce();
+    expect(scene.selectionController.isPinching).toBe(false);
+    scene.selectionController.dispose();
+  });
+
+  it.each(['toolbox', 'navigation'])('ignores %s input during an active stroke', (surface) => {
+    const {scene, left, right, start, end} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    scene.userFlowMode = 'segment';
+    scene.isSelectionMode = true;
+    scene.selectionController.setDrawMode(true);
+    scene.syncTransformGizmo();
+    scene.assetToolbox = new WorkspaceAssetToolbox((action, assetId) =>
+      scene.handleAssetToolboxAction(action, assetId));
+    scene.assetToolboxCard = scene.assetToolbox.card;
+    scene.add(scene.assetToolbox.card);
+    scene.updateAssetToolbox();
+    addModeNavigation(scene);
+    left.position.set(0, 0, 0);
+    const apply = vi.spyOn(scene.selectionController, 'applyStrokeToSelection');
+    start(left);
+    expect(scene.selectionController.isPinching).toBe(true);
+    if (surface === 'toolbox') {
+      expect(scene.assetToolbox.card.xb.pointerEvents).toBe('none');
+      scene.assetToolbox.activate('keep');
+      expect(scene.selectionController.getPaintMode()).toBe('discard');
+    } else {
+      expect(scene.workspaceModeCard.xb.pointerEvents).toBe('none');
+      scene.workspaceModeButtons.get('compose').onClick();
+      expect(scene.userFlowMode).toBe('segment');
+    }
+    start(right);
+    end(right);
+    expect(scene.selectionController.isPinching).toBe(true);
+    end(left);
+    expect(apply).toHaveBeenCalledOnce();
+    expect(scene.assetToolbox.card.xb.pointerEvents).toBe('auto');
+    expect(scene.workspaceModeCard.xb.pointerEvents).toBe('auto');
+    scene.assetToolbox.dispose();
+    scene.selectionController.dispose();
+  });
+
+  it('blocks new strokes while a mode-switch save is pending', async () => {
+    const {scene, left, right, start, end} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    scene.userFlowMode = 'segment';
+    scene.isSelectionMode = true;
+    scene.selectionController.setDrawMode(true);
+    scene.syncTransformGizmo();
+    left.position.set(0, 0, 0);
+    right.position.set(0, 0, 0);
+    const apply = vi.spyOn(scene.selectionController, 'applyStrokeToSelection');
+    let finishSave!: (value: object) => void;
+    vi.spyOn(scene, 'saveUserFlowWorkspaceOverwrite').mockImplementation(
+      () => new Promise((resolve) => { finishSave = resolve; })
+    );
+    start(left);
+    expect(scene.selectionController.isPinching).toBe(true);
+    end(left);
+    apply.mockClear();
+    const transition = scene.switchWorkspaceMode('compose');
+    expect(scene.selectionController.isPinching).toBe(false);
+    start(right);
+    expect(scene.selectionController.isPinching).toBe(false);
+    end(left);
+    end(right);
+    finishSave({error: 'Save failed'});
+    await transition;
+    expect(scene.userFlowMode).toBe('segment');
+    expect(apply).not.toHaveBeenCalled();
+    scene.selectionController.dispose();
+  });
+
+  it('cancels a Paint stroke when the active view changes', () => {
     const {scene, left, start, end} = makeInteractionScene();
     const picker = scene.assetInteractionController;
-    scene.getAssetPreviewModel('mug').position.x = 1;
     const paint = {
       getDrawMode: () => true, onSelectStart: vi.fn(), onSelectEnd: vi.fn(), cancelStroke: vi.fn(),
     };
     scene.selectionController = paint;
+    scene.isSelectionMode = true;
     const onSelect = vi.fn();
     picker.onSelect = onSelect;
-    left.position.set(0, 0, 0);
+    picker.hoveredByController.set(left, 'other');
     start(left);
-    expect(scene.paintSelectionCandidates.has(left)).toBe(true);
-    scene.setAssetViewMode('other', 'kept-only');
-    expect(scene.paintSelectionCandidates.has(left)).toBe(false);
+    expect(picker.selectionCandidates.has(left)).toBe(false);
+    scene.setAssetViewMode('mug', 'kept-only');
+    expect(picker.selectionCandidates.has(left)).toBe(false);
+    expect(paint.onSelectStart).toHaveBeenCalledOnce();
     expect(paint.cancelStroke).toHaveBeenCalledOnce();
     end(left);
     expect(onSelect).not.toHaveBeenCalled();
@@ -902,7 +1219,7 @@ describe('SAM3D workspace gesture routing', () => {
     }
   );
 
-  it('keeps nearby panels interactive until a transform or paint stroke owns input', () => {
+  it('suppresses panels only while a transform or brush stroke owns input', () => {
     const {scene, left, right, start, end} = makeInteractionScene();
     // WorkspaceCard and WorkspaceButton share one backing value for both flags.
     class Control extends THREE.Group {
@@ -1020,11 +1337,11 @@ describe('SAM3D workspace gesture routing', () => {
     scene.assetInteractionController.onSelect = onSelect;
     scene.assetInteractionController.hoveredByController.set(left, 'other');
     start(left);
-    expect(scene.assetInteractionController.selectionCandidates.has(left)).toBe(true);
+    expect(scene.assetInteractionController.selectionCandidates.has(left)).toBe(false);
     end(left);
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith('other');
+    expect(onSelect).not.toHaveBeenCalled();
     expect(paint.onSelectStart).toHaveBeenCalledTimes(2);
-    expect(paint.cancelStroke).toHaveBeenCalledOnce();
+    expect(paint.cancelStroke).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1085,6 +1402,105 @@ describe('SAM3D workspace gesture routing', () => {
     expect(scene.activeAssetId).toBe('mug');
     expect(scene.twoHandScaleController.isActive()).toBe(true);
   });
+
+  it('renders only dropped triangles translucently in Full view without changing the source', () => {
+    const {scene, asset} = makeInteractionScene();
+    scene.createSelectionController();
+    scene.syncSelectionController();
+    const brush = scene.selectionController;
+    const geometry = asset.mesh.geometry;
+    const positions = geometry.getAttribute('position');
+    const index = geometry.index!;
+    const triangle = Array.from(index.array.slice(0, 3));
+    const sourceMaterial = asset.mesh.material;
+    const sourceDispose = vi.spyOn(geometry, 'dispose');
+    brush.applySelections([{nodePath: asset.mesh.userData.selectionNodePath, vertexIndices: triangle}]);
+    const preview = scene.assetDerivedViews.get('mug').children[0] as THREE.Mesh;
+    const materials = preview.material as THREE.Material[];
+    const groups = preview.geometry.groups;
+    expect(preview.geometry.getAttribute('position')).toBe(positions);
+    expect(groups).toHaveLength(2);
+    expect(groups[0].count).toBe(3);
+    expect(materials[groups[0].materialIndex!].opacity).toBe(sourceMaterial.opacity);
+    expect(materials[groups[0].materialIndex!].transparent).toBe(sourceMaterial.transparent);
+    expect(materials[groups[1].materialIndex!].opacity).toBeCloseTo(sourceMaterial.opacity * 0.25);
+    expect(materials[groups[1].materialIndex!].depthWrite).toBe(false);
+    expect(groups.reduce((sum, group) => sum + group.count, 0)).toBe(index.count);
+    const ray = new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, 0, -1));
+    expect(scene.assetInteractionController.collectSelectionHits(ray).map(hit => hit.assetId))
+      .toContain('mug');
+    expect(findNearFieldAsset(scene.assetInteractionController.assets,
+      new THREE.Vector3(0, 0, -1.8), 0.05)?.assetId).toBe('mug');
+    scene.setAssetViewMode('mug', 'kept-only');
+    expect(sourceDispose).not.toHaveBeenCalled();
+    expect(geometry.getAttribute('position')).toBe(positions);
+    expect(preview.geometry.getAttribute('position')).toBeUndefined();
+    scene.setAssetViewMode('mug', 'full');
+    expect(scene.assetDerivedViews.get('mug').userData.isFullSegmentationView).toBe(true);
+    expect(asset.mesh.material).toBe(sourceMaterial);
+  });
+
+  it('preserves material groups and draw ranges in the Full preview', () => {
+    const {scene} = makeInteractionScene();
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 2, 0, 0, 2, 1, 0,
+    ], 3));
+    geometry.setIndex([0, 1, 2, 1, 3, 2, 1, 4, 5]);
+    geometry.addGroup(0, 3, 1);
+    geometry.addGroup(3, 6, 0);
+    geometry.setDrawRange(3, 6);
+    const materials = [new THREE.MeshBasicMaterial({color: 'red'}),
+      new THREE.MeshBasicMaterial({color: 'blue'})];
+    const mesh = new THREE.Mesh(geometry, materials);
+    const preview = scene.createFullSegmentationMesh(mesh, new Set([1, 2, 3]))!;
+    expect(Array.from(preview.geometry.index!.array)).toEqual([1, 3, 2, 1, 4, 5]);
+    const previewMaterials = preview.material as THREE.Material[];
+    expect(previewMaterials.map(material => material.opacity)).toEqual([1, 0.25]);
+    expect(previewMaterials.map(material => (material as THREE.MeshBasicMaterial).color.getHex()))
+      .toEqual([materials[0].color.getHex(), materials[0].color.getHex()]);
+    expect(geometry.groups).toHaveLength(2);
+    expect(materials[0].transparent).toBe(false);
+    preview.geometry.dispose();
+    previewMaterials.forEach(material => material.dispose());
+    geometry.dispose();
+    materials.forEach(material => material.dispose());
+  });
+
+  it.each([[], [0, 1]].map(indices => ({indices})))(
+    'preserves a mask with no complete triangles across asset switches ($indices)', ({indices}) => {
+      const {scene, asset} = makeInteractionScene();
+      scene.createSelectionController();
+      scene.syncSelectionController();
+      const brush = scene.selectionController;
+      const nodePath = asset.mesh.userData.selectionNodePath;
+      scene.setAssetViewMode('mug', 'kept-only');
+      const triangle = Array.from(asset.mesh.geometry.index!.array.slice(0, 3));
+      brush.applySelections([{nodePath, vertexIndices: triangle}]);
+      const preview = scene.assetDerivedViews.get('mug').children[0];
+      expect(preview.geometry.index.count).toBe(3);
+      expect(asset.mesh.visible).toBe(false);
+      scene.setActiveAsset('other');
+      scene.setActiveAsset('mug');
+      expect(brush.meshes).toEqual([asset.mesh]);
+      const current = scene.assetDerivedViews.get('mug').children[0];
+      const dispose = vi.spyOn(current.geometry, 'dispose');
+      brush.applySelections([{nodePath, vertexIndices: indices}]);
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(scene.assetDerivedViews.get('mug').userData.isFullSegmentationView).toBe(true);
+      expect(scene.getAssetRecord('mug').viewMode).toBe('full');
+      expect(asset.mesh.visible).toBe(false);
+      scene.setActiveAsset('other');
+      scene.setActiveAsset('mug');
+      expect(brush.getSelectionCount()).toBe(indices.length);
+      expect(brush.exportSelections()[0].vertexIndices).toEqual(indices);
+      brush.applySelections([{nodePath, vertexIndices: triangle}]);
+      scene.setAssetViewMode('mug', 'kept-only');
+      expect(scene.assetDerivedViews.get('mug').children[0].geometry.index.count).toBe(3);
+      scene.setAssetViewMode('mug', 'full');
+      expect(scene.assetDerivedViews.get('mug').userData.isFullSegmentationView).toBe(true);
+    }
+  );
 
   it('bounds an indexed kept-only view by its visible triangles', () => {
     const {scene} = makeInteractionScene();

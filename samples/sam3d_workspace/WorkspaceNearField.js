@@ -16,9 +16,10 @@ export function findNearFieldAsset(assets, point, tolerance, previousId, exitPad
     const limit = tolerance + (assetId === previousId ? exitPadding : 0);
     if (!matricesCurrent) content.updateWorldMatrix(true, true);
     if (!isEffectivelyVisible(content)) continue;
-    content.traverseVisible((mesh) => {
-      if (!mesh.isMesh || !mesh.geometry?.attributes.position ||
-          !mesh.material || hasHelperAncestor(mesh, content.parent)) return;
+    content.traverseVisible((displayed) => {
+      if (!displayed.isMesh || !displayed.geometry?.attributes.position ||
+          !displayed.material || hasHelperAncestor(displayed, content.parent)) return;
+      const mesh = displayed.segmentationSource || displayed;
       const geometry = mesh.geometry;
       const index = geometry.index;
       const ranges = displayedRanges(geometry, mesh.material);

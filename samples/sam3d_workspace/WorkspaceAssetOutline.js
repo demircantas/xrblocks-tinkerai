@@ -293,8 +293,9 @@ function opacityOr(value, fallback) {
 
 function displayedSources(content) {
   const sources = [];
-  content.traverse((source) => {
-    if (!source.isMesh || !source.geometry?.attributes.position || !isDisplayed(source)) return;
+  content.traverse((displayed) => {
+    if (!displayed.isMesh || !displayed.geometry?.attributes.position || !isDisplayed(displayed)) return;
+    const source = displayed.segmentationSource || displayed;
     sources.push({
       source, geometry: source.geometry, position: source.geometry.attributes.position,
       index: source.geometry.index, signature: geometrySignature(source),

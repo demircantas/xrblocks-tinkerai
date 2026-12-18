@@ -126,15 +126,16 @@ export function findConeAssets(
       testEdge(triangle.c, triangle.a);
     }
 
-    content.traverseVisible((mesh) => {
+    content.traverseVisible((displayed) => {
       if (
-        !mesh.isMesh ||
-        !mesh.geometry?.attributes.position ||
-        !mesh.material ||
-        !mesh.layers.isEnabled(0) ||
-        hasHelperAncestor(mesh, content.parent)
+        !displayed.isMesh ||
+        !displayed.geometry?.attributes.position ||
+        !displayed.material ||
+        !displayed.layers.isEnabled(0) ||
+        hasHelperAncestor(displayed, content.parent)
       )
         return;
+      const mesh = displayed.segmentationSource || displayed;
       const geometry = mesh.geometry;
       const ranges = displayedRanges(geometry, mesh.material);
       if (!ranges.length) return;

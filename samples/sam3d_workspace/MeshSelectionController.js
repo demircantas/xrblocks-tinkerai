@@ -3,13 +3,12 @@ import * as xb from 'xrblocks';
 import {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
 
 const DEFAULT_PROXIMITY = 0.03;
-const DEFAULT_SELECTION_BRUSH_RADIUS = 0.08;
-const DEFAULT_VISUAL_BRUSH_RADIUS = 0.08;
+export const DEFAULT_BRUSH_RADIUS = 0.08;
 const DEFAULT_STAMP_INTERVAL_MS = 12;
 const DEFAULT_SAMPLE_STEP_DISTANCE = 0.015;
-const MIN_BRUSH_RADIUS = 0.01;
-const MAX_BRUSH_RADIUS = 0.1;
-const IDLE_BRUSH_OPACITY = 0.16;
+export const MIN_BRUSH_RADIUS = 0.01;
+export const MAX_BRUSH_RADIUS = 0.1;
+const IDLE_BRUSH_OPACITY = 0.24;
 const ACTIVE_BRUSH_OPACITY = 0.45;
 const STATUS_INTERVAL_MS = 120;
 const SCULPT_RESOLUTION = 28;
@@ -31,23 +30,53 @@ const IDLE_PREVIEW_POSITION_EPSILON = 0.001;
 const IDENTITY_QUATERNION = new THREE.Quaternion();
 const NO_RAYCAST = () => {};
 
+// Consecutive stamps are usually close together. Bound runs once on release
+// so a distant vertex can skip entire sections of a long stroke.
+function buildStrokeBounds(points, radius, start = 0, end = points.length) {
+  const bounds = new THREE.Box3();
+  if (end - start <= 12) {
+    for (let i = start; i < end; i++) bounds.expandByPoint(points[i]);
+    return {bounds: bounds.expandByScalar(radius), start, end};
+  }
+  const middle = Math.floor((start + end) / 2);
+  const left = buildStrokeBounds(points, radius, start, middle);
+  const right = buildStrokeBounds(points, radius, middle, end);
+  return {bounds: bounds.union(left.bounds).union(right.bounds), left, right};
+}
+
+function touchesStroke(vertex, points, radiusSq, run) {
+  if (run && !run.bounds.containsPoint(vertex)) return false;
+  if (run?.left) {
+    return touchesStroke(vertex, points, radiusSq, run.left) ||
+      touchesStroke(vertex, points, radiusSq, run.right);
+  }
+  const end = run?.end ?? points.length;
+  for (let i = run?.start ?? 0; i < end; i++) {
+    if (vertex.distanceToSquared(points[i]) <= radiusSq) return true;
+  }
+  return false;
+}
+
 export class MeshSelectionController {
   constructor({
     sceneRoot,
+    getHandBrushPoint = () => null,
     onSelectionChanged = () => {},
     onStatus = () => {},
   }) {
     this.sceneRoot = sceneRoot;
+    this.getHandBrushPoint = getHandBrushPoint;
     this.onSelectionChanged = onSelectionChanged;
     this.onStatus = onStatus;
 
     this.overlay = new THREE.Group();
     this.overlay.ignoreReticleRaycast = true;
+    this.overlay.matrixAutoUpdate = false;
     this.sceneRoot.add(this.overlay);
 
     this.raycaster = new THREE.Raycaster();
-    this.selectionBrushRadius = DEFAULT_SELECTION_BRUSH_RADIUS;
-    this.visualBrushRadius = DEFAULT_VISUAL_BRUSH_RADIUS;
+    this.selectionBrushRadius = DEFAULT_BRUSH_RADIUS;
+    this.visualBrushRadius = DEFAULT_BRUSH_RADIUS;
     this.proximity = DEFAULT_PROXIMITY;
     this.paintMode = 'discard';
     this.stampIntervalMs = DEFAULT_STAMP_INTERVAL_MS;
@@ -62,12 +91,12 @@ export class MeshSelectionController {
     this.isDrawMode = false;
     this.isPinching = false;
     this.activePinchSource = null;
+    this.activePinchInputSource = null;
     this.selectionDirty = false;
     this.implicitKeepAll = true;
     this.totalVertexCount = 0;
     this.selectedVertexCount = 0;
     this.strokeWorldPoints = [];
-    this.visualStrokePoints = [];
     this.sculptMesh = null;
     this.sculptSphereGeometry = null;
     this.sculptSphereMaterial = null;
@@ -81,7 +110,6 @@ export class MeshSelectionController {
     this.filteredStrokePoint = null;
 
     this._tmpRotation = new THREE.Matrix4();
-    this._tmpScale = new THREE.Vector3();
     this._tmpWorldPoint = new THREE.Vector3();
     this._tmpLocalPoint = new THREE.Vector3();
     this._tmpRayDirection = new THREE.Vector3();
@@ -91,11 +119,14 @@ export class MeshSelectionController {
     this._tmpBoxCenter = new THREE.Vector3();
     this._tmpSphereScale = new THREE.Vector3();
     this._tmpInstanceMatrix = new THREE.Matrix4();
+    this._strokeBounds = new THREE.Box3();
+    this._meshInverse = new THREE.Matrix4();
   }
 
   dispose() {
     this.detach();
     this.sceneRoot?.remove(this.overlay);
+    this.disposeIdlePreviewResources();
     this.disposeDebugSphereResources();
   }
 
@@ -128,12 +159,12 @@ export class MeshSelectionController {
     this.meshByNodePath.clear();
     this.isPinching = false;
     this.activePinchSource = null;
+    this.activePinchInputSource = null;
     this.selectionDirty = false;
     this.implicitKeepAll = true;
     this.totalVertexCount = 0;
     this.selectedVertexCount = 0;
     this.strokeWorldPoints = [];
-    this.visualStrokePoints = [];
     this.filteredStrokePoint = null;
   }
 
@@ -141,7 +172,8 @@ export class MeshSelectionController {
     if (!model) return null;
     return (
       model.getObjectByName?.('ModelViewerVisual') ||
-      model.children.find((child) => child.type === 'Group' || child.type === 'Scene') ||
+      model.children.find((child) => !child.userData?.isDerivedKeptOnly &&
+        (child.type === 'Group' || child.type === 'Scene')) ||
       model
     );
   }
@@ -250,7 +282,10 @@ export class MeshSelectionController {
   }
 
   setPaintMode(mode) {
-    this.paintMode = mode === 'keep' ? 'keep' : 'discard';
+    const nextMode = mode === 'keep' ? 'keep' : 'discard';
+    if (this.paintMode === nextMode) return;
+    if (this.isPinching) this.cancelStroke();
+    this.paintMode = nextMode;
     this.updateSculptMaterial();
   }
 
@@ -260,14 +295,16 @@ export class MeshSelectionController {
 
   setBrushRadius(radius) {
     const nextRadius = THREE.MathUtils.clamp(radius, MIN_BRUSH_RADIUS, MAX_BRUSH_RADIUS);
+    if (nextRadius === this.selectionBrushRadius) return nextRadius;
+    if (this.isPinching) this.cancelStroke();
     this.selectionBrushRadius = nextRadius;
     this.visualBrushRadius = nextRadius;
-    if (this.activeModel) {
+    if (!USE_DEBUG_SPHERE_BRUSH && this.activeModel) {
       this.updateSculptBounds();
     }
-    if (this.sculptMesh && USE_DEBUG_SPHERE_BRUSH) {
+    if (this.sculptMesh && USE_DEBUG_SPHERE_BRUSH && this.strokeWorldPoints.length) {
       this.refreshDebugSphereInstances();
-    } else if (this.sculptMesh) {
+    } else if (!USE_DEBUG_SPHERE_BRUSH && this.sculptMesh) {
       this.rebuildSculptMesh();
     }
     this.updateIdlePreviewSphereScale();
@@ -341,7 +378,8 @@ export class MeshSelectionController {
 
     const selections = [];
     for (const meta of this.meshMetaByNodePath.values()) {
-      if (!meta.selectedCount) continue;
+      // [] means implicit keep-all. One empty node record represents keep-none.
+      if (!meta.selectedCount && (this.selectedVertexCount || selections.length)) continue;
       const vertexIndices = [];
       for (let i = 0; i < meta.selectionMask.length; i++) {
         if (meta.selectionMask[i]) {
@@ -397,17 +435,6 @@ export class MeshSelectionController {
     return Math.max(baseSpacing * turnMultiplier, minimum);
   }
 
-  getVisualPointSpacing(speed = 0, turnAngle = 0) {
-    return this.getAdaptiveSpacing({
-      radius: this.visualBrushRadius,
-      speed,
-      turnAngle,
-      slowFactor: 0.06,
-      fastFactor: 0.22,
-      minimum: this.sampleStepDistance * 0.08,
-    });
-  }
-
   getSelectionPointSpacing(speed = 0, turnAngle = 0) {
     return this.getAdaptiveSpacing({
       radius: this.selectionBrushRadius,
@@ -441,20 +468,6 @@ export class MeshSelectionController {
     const alpha = THREE.MathUtils.lerp(STROKE_FILTER_MIN_ALPHA, STROKE_FILTER_MAX_ALPHA, speedT);
     this.filteredStrokePoint.lerp(worldPoint, alpha);
     return this.filteredStrokePoint.clone();
-  }
-
-  appendVisualStrokePoint(point, speed = 0, turnAngle = 0) {
-    const spacing = this.getVisualPointSpacing(speed, turnAngle);
-    const lastPoint = this.visualStrokePoints[this.visualStrokePoints.length - 1];
-    if (lastPoint && lastPoint.distanceToSquared(point) < spacing * spacing) {
-      return;
-    }
-
-    const visualPoint = point.clone();
-    this.visualStrokePoints.push(visualPoint);
-    if (USE_DEBUG_SPHERE_BRUSH) {
-      this.appendDebugSphereInstance(visualPoint);
-    }
   }
 
   ensureSculptMesh() {
@@ -592,12 +605,12 @@ export class MeshSelectionController {
       return;
     }
 
-    this.ensureDebugSphereCapacity(this.visualStrokePoints.length);
+    this.ensureDebugSphereCapacity(this.strokeWorldPoints.length);
     const radius = Math.max(this.visualBrushRadius, 0.01);
     this._tmpSphereScale.setScalar(radius);
 
     let count = 0;
-    for (const point of this.visualStrokePoints) {
+    for (const point of this.strokeWorldPoints) {
       this._tmpInstanceMatrix.compose(
         point,
         IDENTITY_QUATERNION,
@@ -623,7 +636,7 @@ export class MeshSelectionController {
       return;
     }
 
-    const nextCount = this.visualStrokePoints.length;
+    const nextCount = this.strokeWorldPoints.length;
     this.ensureDebugSphereCapacity(nextCount);
 
     const radius = Math.max(this.visualBrushRadius, 0.01);
@@ -648,7 +661,6 @@ export class MeshSelectionController {
 
   clearSculptMesh() {
     this.strokeWorldPoints = [];
-    this.visualStrokePoints = [];
     if (!this.sculptMesh) {
       return;
     }
@@ -706,7 +718,7 @@ export class MeshSelectionController {
       const point = filteredPoint.clone();
       this.strokeWorldPoints.push(point);
       if (USE_DEBUG_SPHERE_BRUSH) {
-        this.appendVisualStrokePoint(point, 0, 0);
+        this.appendDebugSphereInstance(point);
       } else {
         this.rebuildSculptMesh();
       }
@@ -727,7 +739,7 @@ export class MeshSelectionController {
       const point = this._tmpInterpPoint.clone();
       this.strokeWorldPoints.push(point);
       if (USE_DEBUG_SPHERE_BRUSH) {
-        this.appendVisualStrokePoint(point, speed, turnAngle);
+        this.appendDebugSphereInstance(point);
       }
     }
     if (!USE_DEBUG_SPHERE_BRUSH) {
@@ -740,49 +752,46 @@ export class MeshSelectionController {
       return false;
     }
 
+    if (this.paintMode === 'keep' && this.implicitKeepAll) return false;
     if (this.paintMode === 'discard') {
       this.ensureExplicitKeepMask();
     }
 
     let changed = 0;
+    const radius = this.selectionBrushRadius;
+    const radiusSq = radius * radius;
+    const runs = this.strokeWorldPoints.length > 32
+      ? buildStrokeBounds(this.strokeWorldPoints, radius) : null;
+    const vertex = this._tmpLocalPoint;
     for (const meta of this.meshMetaByNodePath.values()) {
       const mesh = meta.mesh;
-      mesh.getWorldScale(this._tmpScale);
-      const avgScale =
-        (this._tmpScale.x + this._tmpScale.y + this._tmpScale.z) / 3;
-      const localRadius = this.selectionBrushRadius / Math.max(avgScale, 1e-6);
-      const radiusSq = localRadius * localRadius;
-      const pos = meta.positionAttr.array;
-      const stride = meta.positionAttr.itemSize || 3;
-
-      // getWorldScale already refreshed matrixWorld. Reject vertices outside
-      // the stroke before doing the exact per-sample distance tests.
-      const inverse = new THREE.Matrix4().copy(mesh.matrixWorld).invert();
-      const localStrokePoints = this.strokeWorldPoints.map((point) =>
-        point.clone().applyMatrix4(inverse)
+      mesh.updateWorldMatrix(true, false);
+      const determinant = mesh.matrixWorld.determinant();
+      if (!Number.isFinite(determinant) || determinant === 0) continue;
+      const inverse = this._meshInverse.copy(mesh.matrixWorld).invert();
+      const bounds = this._strokeBounds.makeEmpty();
+      for (const point of this.strokeWorldPoints) {
+        bounds.expandByPoint(vertex.copy(point).applyMatrix4(inverse));
+      }
+      // Bound the world-space sphere in mesh space, including any nonuniform
+      // scale or shear inherited from parents. Test surviving vertices in world space.
+      const m = inverse.elements;
+      this._tmpBoxSize.set(
+        radius * Math.hypot(m[0], m[4], m[8]),
+        radius * Math.hypot(m[1], m[5], m[9]),
+        radius * Math.hypot(m[2], m[6], m[10])
       );
-      const bounds = new THREE.Box3().setFromPoints(localStrokePoints).expandByScalar(localRadius);
+      bounds.expandByVector(this._tmpBoxSize);
+      const position = meta.positionAttr;
+      const packed = position.itemSize === 3 && !position.isInterleavedBufferAttribute &&
+        !position.normalized ? position.array : null;
 
       for (let i = 0; i < meta.vertexCount; i++) {
-        const base = i * stride;
-        const vx = pos[base];
-        const vy = pos[base + 1];
-        const vz = pos[base + 2];
-
-        if (vx < bounds.min.x || vx > bounds.max.x ||
-            vy < bounds.min.y || vy > bounds.max.y ||
-            vz < bounds.min.z || vz > bounds.max.z) continue;
-        let touched = false;
-        for (const strokePoint of localStrokePoints) {
-          const dx = vx - strokePoint.x;
-          const dy = vy - strokePoint.y;
-          const dz = vz - strokePoint.z;
-          if (dx * dx + dy * dy + dz * dz <= radiusSq) {
-            touched = true;
-            break;
-          }
-        }
-        if (!touched) continue;
+        if (packed) vertex.fromArray(packed, i * 3);
+        else vertex.fromBufferAttribute(position, i);
+        if (!bounds.containsPoint(vertex)) continue;
+        vertex.applyMatrix4(mesh.matrixWorld);
+        if (!touchesStroke(vertex, this.strokeWorldPoints, radiusSq, runs)) continue;
 
         if (this.paintMode === 'keep') {
           if (!this.implicitKeepAll && !meta.selectionMask[i]) {
@@ -817,9 +826,9 @@ export class MeshSelectionController {
   }
 
   resolveWorldPointFromSource(source) {
-    if (!source || !this.meshes.length) return null;
-    if (xb.core.renderer?.xr?.isPresenting) {
-      return source.getWorldPosition(this._tmpWorldPoint).clone();
+    if (!this.isSourceTracked(source) || !this.meshes.length) return null;
+    if (xb.core?.renderer?.xr?.isPresenting) {
+      return this.readXrBrushPoint(source);
     }
 
     this._tmpRotation.identity().extractRotation(source.matrixWorld);
@@ -830,7 +839,26 @@ export class MeshSelectionController {
 
     const intersections = this.raycaster.intersectObjects(this.meshes, false);
     if (!intersections.length) return null;
-    return intersections[0].point.clone();
+    return intersections[0].point;
+  }
+
+  isSourceTracked(source) {
+    return !!source && source.visible !== false && source.userData?.connected !== false;
+  }
+
+  readXrBrushPoint(source) {
+    const point = source.inputSource?.hand
+      ? this.getHandBrushPoint(source, this._tmpWorldPoint)
+      : source.getWorldPosition(this._tmpWorldPoint);
+    return point && Number.isFinite(point.x) && Number.isFinite(point.y) &&
+      Number.isFinite(point.z) ? point : null;
+  }
+
+  updateOverlayTransform() {
+    // Brush samples and sphere radii are in world space.
+    this.sceneRoot.updateWorldMatrix(true, false);
+    this.overlay.matrix.copy(this.sceneRoot.matrixWorld).invert();
+    this.overlay.matrixWorldNeedsUpdate = true;
   }
 
   getIdlePreviewSources() {
@@ -893,7 +921,7 @@ export class MeshSelectionController {
   }
 
   updateIdlePreviewSphereScale() {
-    if (!this.idlePreviewMeshes.length) {
+    if (!this.idlePreviewMeshes?.length) {
       return;
     }
     const radius = Math.max(this.visualBrushRadius, 0.01);
@@ -937,10 +965,12 @@ export class MeshSelectionController {
       return;
     }
 
-    const points = this.getIdlePreviewSources()
-      .map((source) => this.resolveWorldPointFromSource(source))
-      .filter(Boolean)
-      .slice(0, MAX_IDLE_PREVIEW_SPHERES);
+    const points = [];
+    for (const source of this.getIdlePreviewSources()) {
+      const point = this.resolveWorldPointFromSource(source);
+      if (point) points.push(point.clone());
+      if (points.length === MAX_IDLE_PREVIEW_SPHERES) break;
+    }
 
     if (!points.length) {
       this.hideIdlePreviewSpheres();
@@ -969,9 +999,15 @@ export class MeshSelectionController {
 
   sampleDrawFromSource(source, force = false) {
     if (!source || !this.isDrawMode || !this.meshes.length) return;
+    const xr = xb.core?.renderer?.xr?.isPresenting;
+    const xrPoint = xr ? this.readXrBrushPoint(source) : null;
+    if (xr && !xrPoint) {
+      this.cancelStroke();
+      return;
+    }
     const now = performance.now();
     if (!force && now - this.lastStampTimeMs < this.stampIntervalMs) return;
-    const worldPoint = this.resolveWorldPointFromSource(source);
+    const worldPoint = xr ? xrPoint : this.resolveWorldPointFromSource(source);
     if (!worldPoint) return;
 
     this.hideIdlePreviewSpheres();
@@ -982,11 +1018,13 @@ export class MeshSelectionController {
   }
 
   onSelectStart(event) {
-    if (!this.isDrawMode || this.isPinching) return;
+    const source = event.source.controller;
+    if (!this.isDrawMode || this.isPinching || !this.isSourceTracked(source)) return;
+    this.updateOverlayTransform();
     this.isPinching = true;
-    this.activePinchSource = event.source.controller;
+    this.activePinchSource = source;
+    this.activePinchInputSource = source.inputSource;
     this.strokeWorldPoints = [];
-    this.visualStrokePoints = [];
     this.filteredStrokePoint = null;
     this.ensureSculptMesh();
     this.sampleDrawFromSource(this.activePinchSource, true);
@@ -995,49 +1033,61 @@ export class MeshSelectionController {
   onSelecting(event) {
     if (!this.isDrawMode || !this.isPinching ||
       event.source.controller !== this.activePinchSource) return;
+    if (!this.isStrokeSourceAvailable()) {
+      this.cancelStroke();
+      return;
+    }
     this.sampleDrawFromSource(this.activePinchSource);
+  }
+
+  isStrokeSourceAvailable() {
+    const source = this.activePinchSource;
+    return this.isSourceTracked(source) && source.inputSource === this.activePinchInputSource;
   }
 
   onSelectEnd(event) {
     if (!this.isDrawMode || !this.isPinching) return;
     if (event.source.controller === this.activePinchSource) {
-      if (event.reason !== 'released') {
+      if (event.reason !== 'released' || !this.isStrokeSourceAvailable() ||
+          (xb.core?.renderer?.xr?.isPresenting && !this.readXrBrushPoint(this.activePinchSource))) {
         this.cancelStroke();
         return;
       }
 
       this.isPinching = false;
       this.activePinchSource = null;
+      this.activePinchInputSource = null;
       this.filteredStrokePoint = null;
 
       const didChange = this.applyStrokeToSelection();
       this.clearSculptMesh();
-
-      if (didChange) {
-        this.selectionDirty = false;
-        this.emitSelectionChanged();
-      }
 
       this.onStatus(
         this.paintMode === 'keep'
           ? `Keep stroke applied. ${this.selectedVertexCount} vertices currently kept.`
           : `Discard stroke applied. ${this.selectedVertexCount} vertices currently kept.`
       );
+      if (didChange) {
+        this.selectionDirty = false;
+        this.emitSelectionChanged();
+      }
     }
   }
 
   cancelStroke() {
     this.isPinching = false;
     this.activePinchSource = null;
+    this.activePinchInputSource = null;
     this.filteredStrokePoint = null;
     this.clearSculptMesh();
   }
 
   update() {
     if (!this.isDrawMode) return;
+    this.updateOverlayTransform();
     if (this.isPinching && this.activePinchSource) {
       const source = this.activePinchSource;
-      if (source.visible === false || source.userData?.connected === false) {
+      if (!this.isStrokeSourceAvailable()) {
         this.cancelStroke();
       } else if (source.userData?.selected !== false) {
         this.sampleDrawFromSource(source);

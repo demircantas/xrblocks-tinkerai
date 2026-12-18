@@ -1,12 +1,19 @@
 import * as xb from 'xrblocks';
+import {
+  DEFAULT_BRUSH_RADIUS,
+  MAX_BRUSH_RADIUS,
+  MIN_BRUSH_RADIUS,
+} from './MeshSelectionController.js';
 import {TOOLBOX_SIZE} from './WorkspaceToolboxPlacement.js';
 
 const KEEP_COLOR = '#16a34a';
 const DROP_COLOR = '#dc2626';
+const MODE_ROW_HEIGHT = 42;
+const MODE_BUTTON_HEIGHT = 36;
 
 /** A contextual toolbox for the committed workspace selection. */
 export class WorkspaceAssetToolbox {
-  constructor(onAction) {
+  constructor(onAction, onBrushRadiusInput = () => {}) {
     this.onAction = onAction;
     this.assetId = null;
     this.mode = null;
@@ -44,13 +51,20 @@ export class WorkspaceAssetToolbox {
 
     this.rows = [];
     for (const actions of [
-      ['paint', 'duplicate'],
-      ['paintMode', 'brushDown', 'brushUp'],
+      ['select', 'paint'],
+      ['chooseAsset', 'duplicate'],
+      ['keep', 'drop'],
       ['preview', 'hand', 'delete'],
       ['cancel', 'confirmDelete'],
     ]) {
+      const modeRow = actions[0] === 'select';
       const row = new xb.UIPanel({
-        style: {flexDirection: 'row', flexGrow: 1, gap: 8},
+        style: modeRow
+          ? {
+              flexDirection: 'row', height: MODE_ROW_HEIGHT, flexShrink: 0,
+              padding: 3, gap: 4, backgroundColor: '#111e30', borderRadius: 8,
+            }
+          : {flexDirection: 'row', flexGrow: 1, flexBasis: 0, minHeight: 36, gap: 8},
       });
       this.card.add(row);
       this.rows.push(row);
@@ -92,6 +106,52 @@ export class WorkspaceAssetToolbox {
         row.add(button);
       }
     }
+
+    this.radiusRow = new xb.UIPanel({
+      style: {flexDirection: 'row', flexGrow: 1, flexBasis: 0, minHeight: 36, gap: 12, alignItems: 'center'},
+    });
+    this.card.add(this.radiusRow);
+    this.radiusLabel = new xb.UIText({
+      text: '',
+      style: {width: 134, fontSize: 18, color: '#ffffff'},
+    });
+    this.radiusSlider = new xb.UISlider({
+      ariaLabel: 'Brush radius',
+      min: MIN_BRUSH_RADIUS,
+      max: MAX_BRUSH_RADIUS,
+      step: 0.001,
+      value: DEFAULT_BRUSH_RADIUS,
+      style: {flexGrow: 1, flexBasis: 0, height: 36},
+      onInput: (radius) => {
+        this.state.brushRadius = radius;
+        this.updateRadiusLabel(radius);
+        onBrushRadiusInput(radius);
+      },
+    });
+    this.radiusRow.add(this.radiusLabel, this.radiusSlider);
+    // Place the track between the operation buttons and the asset actions.
+    this.card.remove(this.rows[3], this.rows[4]);
+    this.card.add(this.rows[3], this.rows[4]);
+
+    const slider = this.radiusSlider;
+    const start = slider.onObjectSelectStart.bind(slider);
+    const end = slider.onObjectSelectEnd.bind(slider);
+    slider.onObjectSelectStart = (event) => {
+      if (!slider.disabled && !this.brushSliderSource && event.source?.controller) {
+        this.brushSliderSource = event.source.controller;
+        this.brushSliderRevision = this.revision;
+        this.interactingSources.add(this.brushSliderSource);
+      }
+      start(event);
+    };
+    slider.onObjectSelectEnd = (event) => {
+      if (this.brushSliderSource === event.source?.controller) {
+        this.interactingSources.delete(this.brushSliderSource);
+        this.brushSliderSource = null;
+        this.updateRadiusControl();
+      }
+      end(event);
+    };
   }
 
   activate(action) {
@@ -122,6 +182,7 @@ export class WorkspaceAssetToolbox {
     assetLabel,
     mode,
     paintEnabled,
+    canChooseAsset,
     paintMode,
     viewMode,
     brushRadius,
@@ -133,6 +194,7 @@ export class WorkspaceAssetToolbox {
     if (
       assetId !== this.assetId ||
       mode !== this.mode ||
+      paintEnabled !== this.state?.paintEnabled ||
       isVisible !== this.isVisible
     ) {
       this.confirmingDelete = false;
@@ -142,7 +204,7 @@ export class WorkspaceAssetToolbox {
     this.isVisible = isVisible;
     this.assetId = assetId;
     this.mode = mode;
-    this.state = {assetLabel, paintEnabled, paintMode, viewMode, brushRadius};
+    this.state = {assetLabel, paintEnabled, canChooseAsset, paintMode, viewMode, brushRadius};
     this.card.visible = isVisible;
     if (!interactive || !this.card.visible) this.interactingSources.clear();
     this.card.xb.interactionEnabled = interactive && this.card.visible;
@@ -155,46 +217,47 @@ export class WorkspaceAssetToolbox {
     const compose = this.mode === 'compose';
     const hasAsset = !!this.assetId;
     const editing = !this.confirmingDelete;
+    const painting = !!this.state?.paintEnabled;
+    const showModes = editing && hasAsset && segment;
+    const showChooser = showModes && !painting && this.state?.canChooseAsset;
+    const showDuplicate = editing && hasAsset && compose;
+    const [modeRow, assetRow, operationRow, actionRow, confirmationRow] = this.rows;
     const title = this.confirmingDelete
       ? `Delete ${this.state?.assetLabel || 'this asset'}?`
       : this.state?.assetLabel || 'Asset';
     if (this.title.text !== title) this.title.text = title;
-    this.setRow(this.rows[0], editing && hasAsset && (segment || compose), {
-      paint: segment,
+    this.setRow(modeRow, showModes, {select: true, paint: true}, MODE_BUTTON_HEIGHT);
+    this.setRow(assetRow, showChooser || showDuplicate, {
+      chooseAsset: showChooser,
       duplicate: compose,
     });
-    this.setRow(this.rows[1], editing && segment && this.state?.paintEnabled, {
-      paintMode: true,
-      brushDown: true,
-      brushUp: true,
+    this.setRow(operationRow, showModes && painting, {
+      keep: true,
+      drop: true,
     });
-    this.setRow(this.rows[2], editing && hasAsset, {
+    this.setRow(actionRow, editing && hasAsset, {
       preview: segment,
-      hand: true,
+      hand: !segment || !this.state?.paintEnabled,
       delete: true,
     });
-    this.setRow(this.rows[3], this.confirmingDelete, {
+    this.setRow(confirmationRow, this.confirmingDelete, {
       cancel: true,
       confirmDelete: true,
     });
     const rowCount =
-      (editing && hasAsset && (segment || compose) ? 1 : 0) +
-      (editing && segment && this.state?.paintEnabled ? 1 : 0) +
+      (showModes ? 1 : 0) +
+      (showChooser || showDuplicate ? 1 : 0) +
+      (showModes && painting ? 2 : 0) +
       (editing && hasAsset ? 1 : 0) +
       (this.confirmingDelete ? 1 : 0);
-    const height = Math.max(0.18, 0.06 + rowCount * 0.06);
+    const height = Math.min(TOOLBOX_SIZE.height, Math.max(0.18, 0.06 + rowCount * 0.06));
     if (this.card.size.height !== height) this.card.size.height = height;
-    this.setLabel(
-      'paint',
-      this.state?.paintEnabled ? 'Paint: On' : 'Paint: Off'
-    );
-    this.setLabel(
-      'paintMode',
-      this.state?.paintMode === 'keep' ? 'Keep' : 'Drop'
-    );
+    this.setLabel('select', 'Select');
+    this.setLabel('paint', 'Paint');
+    this.setLabel('keep', '+ Keep');
+    this.setLabel('drop', '− Drop');
     this.setLabel('duplicate', 'Duplicate');
-    this.setLabel('brushDown', 'Brush −');
-    this.setLabel('brushUp', 'Brush +');
+    this.setLabel('chooseAsset', 'Choose asset');
     this.setLabel(
       'preview',
       this.state?.viewMode === 'kept-only' ? 'Full view' : 'Kept view'
@@ -203,20 +266,46 @@ export class WorkspaceAssetToolbox {
     this.setLabel('delete', 'Delete');
     this.setLabel('cancel', 'Cancel');
     this.setLabel('confirmDelete', 'Delete');
-    this.setColor('paint', this.state?.paintEnabled ? '#00676b' : '#243b53');
-    this.setColor(
-      'paintMode',
-      this.state?.paintMode === 'keep' ? KEEP_COLOR : DROP_COLOR
-    );
+    this.setActive('select', !painting, '#00676b', '#111e30');
+    this.setActive('paint', painting, '#00676b', '#111e30');
+    this.setActive('keep', this.state?.paintMode === 'keep', KEEP_COLOR);
+    this.setActive('drop', this.state?.paintMode === 'discard', DROP_COLOR);
+    this.updateRadiusControl();
   }
 
-  setRow(row, visible, actions) {
+  updateRadiusControl() {
+    const slider = this.radiusSlider;
+    const shown = this.mode === 'segment' && !!this.assetId &&
+      this.state?.paintEnabled && !this.confirmingDelete;
+    const display = shown ? 'flex' : 'none';
+    if (this.radiusRow.style.display !== display) this.radiusRow.style.display = display;
+    this.radiusRow.visible = !!shown;
+    slider.disabled = !shown || !this.card.xb.interactionEnabled ||
+      (!!this.brushSliderSource && this.brushSliderRevision !== this.revision);
+    const pointerEvents = slider.disabled ? 'none' : 'auto';
+    if (slider.xb.pointerEvents !== pointerEvents) slider.xb.pointerEvents = pointerEvents;
+    if (!this.brushSliderSource && Number.isFinite(this.state?.brushRadius) &&
+        Math.abs(slider.value - this.state.brushRadius) > 0.000001) {
+      slider.value = this.state.brushRadius;
+    }
+    this.updateRadiusLabel(slider.value);
+  }
+
+  updateRadiusLabel(radius) {
+    const text = `Radius ${(radius * 100).toFixed(1)} cm`;
+    if (this.radiusLabel.text !== text) this.radiusLabel.text = text;
+  }
+
+  setRow(row, visible, actions, height = this.mode === 'segment' && this.state?.paintEnabled ? 36 : undefined) {
     const display = visible ? 'flex' : 'none';
     if (row.style.display !== display) row.style.display = display;
+    row.visible = !!visible;
     for (const button of row.children) {
       const shown = visible && actions[button.userData.toolboxAction];
       const display = shown ? 'flex' : 'none';
       if (button.style.display !== display) button.style.display = display;
+      button.visible = !!shown;
+      if (button.style.height !== height) button.style.height = height;
       const pointerEvents = shown ? 'auto' : 'none';
       if (button.xb.pointerEvents !== pointerEvents)
         button.xb.pointerEvents = pointerEvents;
@@ -228,10 +317,16 @@ export class WorkspaceAssetToolbox {
     if (button.label !== label) button.label = label;
   }
 
-  setColor(action, color) {
+  setActive(action, active, activeColor, inactiveColor = '#243b53') {
     const button = this.buttons.get(action);
+    const color = active ? activeColor : inactiveColor;
     if (button.style.backgroundColor !== color)
       button.style.backgroundColor = color;
+    const borderWidth = active ? 2 : 0;
+    if (button.style.borderWidth !== borderWidth) button.style.borderWidth = borderWidth;
+    if (button.style.borderColor !== '#ffffff') button.style.borderColor = '#ffffff';
+    const label = active ? button.label + ', active' : button.label;
+    if (button.ariaLabel !== label) button.ariaLabel = label;
   }
 
   dispose() {

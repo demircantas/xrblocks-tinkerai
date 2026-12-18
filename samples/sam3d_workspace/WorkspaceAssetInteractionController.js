@@ -141,6 +141,13 @@ export class WorkspaceAssetInteractionController {
     this.selectionCandidates.clear();
   }
 
+  clearHover() {
+    if (!this.hoveredByController.size && !this.hoverHitsByController.size) return;
+    this.hoveredByController.clear();
+    this.hoverHitsByController.clear();
+    this.refreshVisuals();
+  }
+
   updateHover(controller, {blocked = false, nearPoint = null, allowConic = true} = {}) {
     if (!controller) return null;
     const previous = this.hoveredByController.get(controller) || null;
@@ -225,8 +232,9 @@ export class WorkspaceAssetInteractionController {
     if (!entry) return;
     // View setup runs on load and after segmentation, before first hover.
     entry.content.updateWorldMatrix(true, true);
-    entry.content.traverseVisible((mesh) => {
-      if (mesh.isMesh && mesh.geometry?.attributes.position && !hasHelperAncestor(mesh, entry.content)) {
+    entry.content.traverseVisible((displayed) => {
+      if (displayed.isMesh && displayed.geometry?.attributes.position && !hasHelperAncestor(displayed, entry.content)) {
+        const mesh = displayed.segmentationSource || displayed;
         const tree = getTree(mesh);
         const owner = mesh.isSkinnedMesh ? mesh : mesh.geometry;
         if (tree && !owner.boundingSphere) owner.computeBoundingSphere();
@@ -271,9 +279,12 @@ export class WorkspaceAssetInteractionController {
     for (const {assetId, content} of this.assets.values()) {
       content.updateWorldMatrix(true, true);
       let nearest = null;
-      content.traverseVisible((object) => {
-        if (!object.isMesh || !object.material || !object.layers.test(this.raycaster.layers) ||
-            !isEffectivelyVisible(object) || hasHelperAncestor(object, content)) return;
+      content.traverseVisible((displayed) => {
+        if (!displayed.isMesh || !displayed.material || !displayed.layers.test(this.raycaster.layers) ||
+            !isEffectivelyVisible(displayed) || hasHelperAncestor(displayed, content)) return;
+        // Full previews display every source triangle. Query the source so its
+        // spatial index remains reusable as the preview's material groups change.
+        const object = displayed.segmentationSource || displayed;
 
         // Raycast against the displayed geometry with a query-only material.
         // Back faces are needed when the ray starts inside a closed mesh.

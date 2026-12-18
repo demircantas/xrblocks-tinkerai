@@ -1,7 +1,10 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import * as THREE from 'three';
+import {core} from 'xrblocks';
 
-vi.mock('xrblocks', () => ({}));
+vi.mock('xrblocks', () => ({
+  core: {renderer: {xr: {get isPresenting() { return false; }}}},
+}));
 
 import {MeshSelectionController} from '../../../samples/sam3d_workspace/MeshSelectionController.js';
 import {WorkspaceTwoHandScaleController} from '../../../samples/sam3d_workspace/WorkspaceTwoHandScaleController.js';
@@ -9,7 +12,100 @@ import {WorkspaceTwoHandScaleController} from '../../../samples/sam3d_workspace/
 describe('SAM3D workspace asset selection restoration', () => {
   let controller: MeshSelectionController | undefined;
 
-  afterEach(() => controller?.dispose());
+  afterEach(() => {
+    controller?.dispose();
+    vi.restoreAllMocks();
+  });
+
+  it('previews and stamps at the tracked fingertip, then discards a stroke if the tip is lost', () => {
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const root = new THREE.Group();
+    root.scale.set(2, 1, 3);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry());
+    root.add(mesh);
+    const source = Object.assign(new THREE.Group(), {inputSource: {hand: {}}});
+    const tip = new THREE.Vector3(0.2, 0.3, 0.4);
+    let tracked = true;
+    const changed = vi.fn();
+    controller = new MeshSelectionController({
+      sceneRoot: root,
+      getHandBrushPoint: (_source: unknown, target: THREE.Vector3) => tracked ? target.copy(tip) : null,
+      onSelectionChanged: changed,
+    });
+    controller.attach({assetId: 'test', model: mesh});
+    controller.setDrawMode(true);
+    controller.idlePreviewSource = source;
+    controller.update();
+    expect(controller.idlePreviewMeshes[0].getWorldPosition(new THREE.Vector3())).toEqual(tip);
+
+    const event = {source: {controller: source}, reason: 'released'};
+    controller.onSelectStart(event);
+    expect(controller.strokeWorldPoints).toEqual([tip]);
+    const sampleTime = vi.spyOn(performance, 'now').mockReturnValue(controller.lastStampTimeMs + 20);
+    tip.x += 0.25;
+    controller.onSelecting(event);
+    expect(controller.strokeWorldPoints.length).toBeGreaterThan(2);
+    expect(controller.sculptMesh.count).toBe(controller.strokeWorldPoints.length);
+    for (const [index, point] of controller.strokeWorldPoints.entries()) {
+      const matrix = new THREE.Matrix4();
+      controller.sculptMesh.getMatrixAt(index, matrix);
+      expect(new THREE.Vector3().setFromMatrixPosition(matrix).distanceTo(point)).toBeLessThan(1e-6);
+    }
+    tracked = false;
+    controller.onSelecting(event);
+    expect(controller.isPinching).toBe(false);
+    expect(controller.sculptMesh).toBeNull();
+    tracked = true;
+    controller.onSelectEnd(event);
+    expect(changed).not.toHaveBeenCalled();
+    sampleTime.mockRestore();
+  });
+
+  it('applies the same world-space brush radius under nonuniform asset scale', () => {
+    const root = new THREE.Group();
+    const model = new THREE.Group();
+    model.scale.set(4, 0.5, 2);
+    model.rotation.z = 0.5;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      0.03, 0, 0, // Outside at 12 cm.
+      0, 0.12, 0, // Inside at 6 cm.
+      0, 0, 0.02, // Inside at 4 cm.
+    ], 3));
+    model.add(new THREE.Mesh(geometry));
+    root.add(model);
+    controller = new MeshSelectionController({sceneRoot: root});
+    controller.attach({assetId: 'scaled', model});
+    controller.strokeWorldPoints = [new THREE.Vector3()];
+    expect(controller.applyStrokeToSelection()).toBe(true);
+    expect(controller.exportSelections()[0].vertexIndices).toEqual([0]);
+  });
+
+  it('matches exhaustive world-space tests for long Drop and Keep strokes', () => {
+    const root = new THREE.Group();
+    const model = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, 100, 100));
+    model.scale.set(1.4, 0.7, 2);
+    model.rotation.z = 0.4;
+    root.add(model);
+    controller = new MeshSelectionController({sceneRoot: root});
+    controller.attach({assetId: 'dense', model});
+    const points = Array.from({length: 201}, (_, i) =>
+      new THREE.Vector3(i / 200 - 0.5, Math.sin(i / 20) * 0.2, 0));
+    controller.strokeWorldPoints = points;
+    controller.selectionBrushRadius = 0.01;
+    expect(controller.applyStrokeToSelection()).toBe(true);
+    const position = model.geometry.attributes.position;
+    const expected = [];
+    for (let i = 0; i < position.count; i++) {
+      const v = new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(model.matrixWorld);
+      if (!points.some(p => v.distanceToSquared(p) <= 0.01 ** 2)) expected.push(i);
+    }
+    expect(controller.exportSelections()[0].vertexIndices).toEqual(expected);
+    controller.setPaintMode('keep');
+    controller.strokeWorldPoints = points;
+    expect(controller.applyStrokeToSelection()).toBe(true);
+    expect(controller.exportSelections()).toEqual([]);
+  });
 
   it('keeps independent masks when switching away and restoring an asset', () => {
     const root = new THREE.Group();
@@ -208,5 +304,27 @@ describe('SAM3D workspace asset selection restoration', () => {
     controller.onSelectEnd(firstEvent);
     expect(sample.mock.calls).toEqual([[first, true], [first, true]]);
     expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['update', 'release', 'cancelled release'])('discards a stroke on %s after input replacement', (when) => {
+    const root = new THREE.Group();
+    const model = new THREE.Group();
+    model.add(new THREE.Mesh(new THREE.BoxGeometry()));
+    root.add(model);
+    const changed = vi.fn();
+    controller = new MeshSelectionController({sceneRoot: root, onSelectionChanged: changed});
+    controller.attach({assetId: 'mug', model});
+    controller.setDrawMode(true);
+    vi.spyOn(controller, 'sampleDrawFromSource').mockImplementation(() => {});
+    const apply = vi.spyOn(controller, 'applyStrokeToSelection');
+    const source = Object.assign(new THREE.Group(), {inputSource: {id: 1}});
+    const event = {source: {controller: source}, reason: 'released'};
+    controller.onSelectStart(event);
+    source.inputSource = {id: 2};
+    if (when === 'update') controller.update();
+    controller.onSelectEnd({...event, reason: when === 'cancelled release' ? 'source-lost' : 'released'});
+    expect(controller.isPinching).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
   });
 });
