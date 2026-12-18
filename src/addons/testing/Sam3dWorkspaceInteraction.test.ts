@@ -524,6 +524,54 @@ describe('workspace capture and review', () => {
     }
   });
 
+  it('preserves Generate button sizes after capture and retake', async () => {
+    // jsdom lacks the canvas used for the reference caption's Unicode glyphs.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      measureText: (text: string) => ({width: text.length * 9}),
+      setTransform() {}, clearRect() {}, fillText() {},
+    } as unknown as CanvasRenderingContext2D);
+    const scene = new Sam3dWorkspaceScene();
+    scene.createWorkspaceUI();
+    scene.setDebugPanelVisibility(false);
+    scene.updateUserFlowUi();
+    const backend = createUIBackend();
+    const mount = backend.createMount(scene.userFlowPanel);
+    try {
+      const viewport = {width: 800, height: 600};
+      const controls = [scene.userFlowButtons[0], scene.userFlowButtons[4],
+        scene.userFlowButtons[5], scene.userFlowGenerateButton];
+      let mappings = mount.commit(ui.theme, viewport, 0);
+      const sizes = () => {
+        mount.update(0.016);
+        return controls.map(button =>
+          mappings?.find(({logical}) => logical === button)?.physical.size.peek()?.map(Math.round));
+      };
+      await vi.waitFor(() => expect(sizes()[0]?.[1]).toBeGreaterThan(0));
+      const before = sizes();
+      const compactHeight = scene.userFlowPanel.size.height;
+      expect(before.map(size => size?.[1])).toEqual([76, 76, 76, 76]);
+      vi.spyOn(scene, 'getDeviceCameraSnapshotWithRetry')
+        .mockResolvedValueOnce('first image').mockResolvedValueOnce('second image');
+      for (let i = 0; i < 2; i++) {
+        await scene.captureScreenshot('camera');
+        mappings = mount.commit(ui.theme, viewport, 0) ?? mappings;
+        expect(sizes()).toEqual(before);
+        expect(scene.userFlowPanel.size.height).toBeCloseTo(compactHeight + 0.176);
+      }
+      scene.userFlowMode = 'segment';
+      scene.updateUserFlowUi();
+      expect(scene.userFlowPanel.size.height).toBeCloseTo(compactHeight);
+      scene.userFlowMode = 'generate';
+      scene.updateUserFlowUi();
+      mappings = mount.commit(ui.theme, viewport, 0) ?? mappings;
+      expect(sizes()).toEqual(before);
+      expect(scene.userFlowPanel.size.height).toBeCloseTo(compactHeight + 0.176);
+    } finally {
+      mount.dispose();
+      backend.dispose();
+    }
+  });
+
   it('updates the preview on retake and after a direct preview reset', async () => {
     const scene = new Sam3dWorkspaceScene();
     scene.createWorkspaceUI();
@@ -2556,6 +2604,9 @@ describe('SAM3D workspace gesture routing', () => {
     expect(groups[0].count).toBe(3);
     expect(materials[groups[0].materialIndex!].opacity).toBe(sourceMaterial.opacity);
     expect(materials[groups[0].materialIndex!].transparent).toBe(sourceMaterial.transparent);
+    expect(materials[groups[0].materialIndex!].side).toBe(THREE.DoubleSide);
+    expect(sourceMaterial.side).toBe(THREE.FrontSide);
+    expect(materials[groups[1].materialIndex!].side).toBe(sourceMaterial.side);
     expect(materials[groups[1].materialIndex!].opacity).toBeCloseTo(sourceMaterial.opacity * 0.25);
     expect(materials[groups[1].materialIndex!].depthWrite).toBe(false);
     expect(groups.reduce((sum, group) => sum + group.count, 0)).toBe(index.count);
@@ -2571,6 +2622,76 @@ describe('SAM3D workspace gesture routing', () => {
     scene.setAssetViewMode('mug', 'full');
     expect(scene.assetDerivedViews.get('mug').userData.isFullSegmentationView).toBe(true);
     expect(asset.mesh.material).toBe(sourceMaterial);
+  });
+
+  it('releases imported maps once after the last model, including stale loads', async () => {
+    const {scene} = makeInteractionScene();
+    const shared = new THREE.Texture();
+    const environment = new THREE.Texture();
+    const stale = new THREE.Texture();
+    const release = vi.spyOn(shared, 'dispose');
+    const skeleton = new THREE.Skeleton([new THREE.Bone()]);
+    const releaseSkeleton = vi.spyOn(skeleton, 'dispose');
+    const releaseStale = vi.spyOn(stale, 'dispose');
+    const releaseEnvironment = vi.spyOn(environment, 'dispose');
+    vi.spyOn(ModelViewer.prototype, 'load').mockImplementation(async function(this: THREE.Group, url) {
+      const map = url === 'stale.glb' ? stale : shared;
+      const mesh = new THREE.SkinnedMesh(new THREE.BoxGeometry(), [
+        new THREE.MeshBasicMaterial({map, envMap: environment}),
+        new THREE.MeshBasicMaterial({map}),
+      ]);
+      const count = mesh.geometry.attributes.position.count;
+      mesh.geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(new Uint16Array(count * 4), 4));
+      mesh.geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute(new Float32Array(count * 4), 4));
+      mesh.normalizeSkinWeights();
+      mesh.bind(skeleton, new THREE.Matrix4());
+      this.add(mesh);
+    });
+    for (const id of ['a', 'b', 'stale']) {
+      const current = vi.fn().mockReturnValueOnce(true).mockReturnValue(id !== 'stale');
+      await scene.instantiateAssetRecord({assetId: id, glbUrl: id + '.glb'}, {isCurrent: current});
+    }
+    expect(releaseStale).toHaveBeenCalledTimes(1);
+    scene.removeAssetInstance('a');
+    expect(release).not.toHaveBeenCalled();
+    expect(releaseSkeleton).not.toHaveBeenCalled();
+    scene.clearAssetInstances();
+    expect(releaseSkeleton).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(releaseEnvironment).not.toHaveBeenCalled();
+    expect(scene.modelResources.size).toBe(0);
+    environment.dispose();
+  });
+
+  it('keeps first-seen preview order across overlapping groups and the 16-bit restart index', () => {
+    const {scene} = makeInteractionScene();
+    const geometry = new THREE.BufferGeometry();
+    const positions = new THREE.BufferAttribute(new Float32Array(65536 * 3), 3);
+    positions.setXYZ(1, 1, 0, 0);
+    positions.setXYZ(2, 0, 1, 0);
+    positions.setXYZ(65535, 0, 0, 1);
+    geometry.setAttribute('position', positions);
+    geometry.setIndex([0, 1, 65535, 0, 1, 2]);
+    geometry.addGroup(0, 6, 0);
+    geometry.addGroup(3, 3, 1);
+    geometry.addGroup(0, 3, 0);
+    const mesh = new THREE.Mesh(geometry, [new THREE.MeshBasicMaterial(), new THREE.MeshBasicMaterial()]);
+    const preview = scene.createFullSegmentationMesh(mesh, [0, 1, 2])!;
+    expect(preview.geometry.index!.array).toBeInstanceOf(Uint32Array);
+    expect(Array.from(preview.geometry.index!.array)).toEqual([0, 1, 65535, 0, 1, 65535, 0, 1, 2, 0, 1, 2]);
+    expect(preview.geometry.groups.map(g => [g.start, g.count])).toEqual([[0, 6], [6, 3], [9, 3]]);
+    const previewMaterials = preview.material as THREE.Material[];
+    expect(previewMaterials.map(m => m.opacity)).toEqual([0.25, 1, 1]);
+    const kept = scene.createKeptOnlyGeometry(geometry, [0, 1, 2])!;
+    expect(kept.index!.array).toBeInstanceOf(Uint16Array);
+    expect(Array.from(kept.index!.array)).toEqual([0, 1, 2]);
+    expect(geometry.index!.count).toBe(6);
+    expect(geometry.attributes.normal).toBeUndefined();
+    kept.dispose();
+    preview.geometry.dispose();
+    previewMaterials.forEach(m => m.dispose());
+    geometry.dispose();
+    mesh.material.forEach(m => m.dispose());
   });
 
   it('preserves material groups and draw ranges in the Full preview', () => {
@@ -3102,6 +3223,26 @@ describe('SAM3D workspace object interaction foundation', () => {
     picker.setPaintingAsset(null);
     expect(outline.group.visible).toBe(true);
     expect(color()).toBe(0x22d3ee);
+  });
+
+  it('welds duplicated corners and suppresses the diagonal even with reversed winding', () => {
+    scene = new THREE.Group();
+    picker = new WorkspaceAssetInteractionController({sceneRoot: scene, outlineOptions: {geometry: 'mesh'}});
+    const asset = makeAsset(-2);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      0, 0, 0, 1, 0, 0, 0, 1, 0,
+      1, 0, 0, 0, 1, 0, 1, 1, 0,
+    ], 3));
+    asset.mesh.geometry.dispose();
+    asset.mesh.geometry = geometry;
+    scene.add(asset.root);
+    picker.registerAsset('mug', asset.root, asset.content);
+    picker.setSelectedAsset('mug');
+    const edges = picker.outline.assets.get('mug')!.meshes[0].edges.geometry;
+    expect(edges.instanceCount).toBe(4);
+    expect(Array.from(edges.attributes.faceNormalA.array).filter(Boolean)).toEqual([1, 1, -1, -1]);
+    geometry.dispose();
   });
 
   it.each(['hull', 'mesh'])('follows displayed geometry and transforms without picking %s outlines', (mode) => {

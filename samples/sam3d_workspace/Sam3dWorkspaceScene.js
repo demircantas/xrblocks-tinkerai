@@ -251,6 +251,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.speechInput = null;
     this.assetInstances = new Map();
     this.assetPreviewModels = new Map();
+    this.modelResources = new Map();
     this.assetDerivedViews = new Map();
     this.catalogItems = [];
     this.catalogIndex = 0;
@@ -1108,6 +1109,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.workspaceComposeButton.onTriggered = () => this.composeSelectedWorkspaceCatalogItem();
     this.libraryPanel.updateLayouts();
 
+    this.previewExtraHeight = 0;
     this.userFlowPanel = new WorkspaceCard({
       width: 0.54,
       height: this.baselineUiEnabled ? 0.94 : 0.72,
@@ -1253,6 +1255,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.trackConfirmationPress(this.userFlowButtons[5]);
     const generateRow = userGrid.addRow({weight: 0.12});
     this.userFlowGenerateRow = generateRow.element;
+    if (!this.baselineUiEnabled) {
+      // Keep capture, prompt, retry and Generate targets at their pre-capture size.
+      for (const row of [...this.userFlowButtonRows, this.userFlowGenerateRow]) {
+        Object.assign(row.style, {height: 76, flexGrow: 0, flexShrink: 0});
+      }
+    }
     this.userFlowGenerateButton = generateRow.addTextButton({
       text: 'Generate', backgroundColor: MODE_GENERATE_COLOR,
       fontColor: '#ffffff', fontSizeDp: 19, width: 0.92, height: 0.68,
@@ -2390,7 +2398,18 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.userFlowCaptureCaptionRow.element.style.display = generating ? 'flex' : 'none';
     // Reserve a readable area for the actual reference image in XR.
     const previewStyle = this.userFlowPreviewRow.element.style;
-    previewStyle.height = this.lastScreenshotDataUrl ? 220 : 44;
+    const compactHeight = 44;
+    const previewHeight = this.lastScreenshotDataUrl ? 220 : compactHeight;
+    // Add only the preview's extra height, preserving any manual card resize.
+    const extraHeight = generating ? previewHeight - compactHeight : 0;
+    const delta = extraHeight - this.previewExtraHeight;
+    if (delta && this.userFlowPanel.size) {
+      const size = this.userFlowPanel.size;
+      const height = size.height + delta * this.userFlowPanel.pixelSize;
+      if (height > 0) size.height = height;
+      this.previewExtraHeight = extraHeight;
+    }
+    previewStyle.height = previewHeight;
     previewStyle.flexGrow = 0;
     previewStyle.flexShrink = 0;
     const captionStyle = this.userFlowCaptureCaptionRow.element.style;
@@ -2439,7 +2458,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       if (this.userFlowCaptureCaption.text !== caption) this.userFlowCaptureCaption.text = caption;
       this.userFlowPreviewImage.visible = !!this.lastScreenshotDataUrl;
       this.userFlowPreviewImageRow.element.style.display = this.lastScreenshotDataUrl ? 'flex' : 'none';
-      captionStyle.height = this.lastScreenshotDataUrl ? 30 : 44;
+      captionStyle.height = this.lastScreenshotDataUrl ? 30 : compactHeight;
       loadImageIfChanged(this.userFlowPreviewImage, this.lastScreenshotDataUrl);
       this.userFlowGenerateButton.disabled = !this.generationRequests.canSubmit ||
         this.captureState.isCapturing || this.isRecordingPrompt ||
@@ -4052,6 +4071,37 @@ export class Sam3dWorkspaceScene extends xb.Script {
     this.syncTransformGizmo();
   }
 
+  trackModelResources(model) {
+    // Capture imported maps before any workspace previews or helpers are added.
+    // ModelViewer disposes the glTF materials and geometry, but not their maps.
+    const resources = new Set();
+    const materials = new Set();
+    this.findModelContentRoot(model)?.traverse((node) => {
+      // Skeletons allocate their bone texture lazily on first render.
+      if (node.isSkinnedMesh && node.skeleton) resources.add(node.skeleton);
+      if (!node.material) return;
+      for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+        if (!material || materials.has(material)) continue;
+        materials.add(material);
+        for (const [name, value] of Object.entries(material)) {
+          if (value?.isTexture && name !== 'envMap' && !value.isRenderTargetTexture) resources.add(value);
+        }
+      }
+    });
+    this.modelResources.set(model, resources);
+  }
+
+  disposePreviewModel(model) {
+    const resources = this.modelResources.get(model);
+    this.modelResources.delete(model);
+    model.dispose?.();
+    if (!resources?.size) return;
+    for (const shared of this.modelResources.values()) {
+      for (const resource of shared) resources.delete(resource);
+    }
+    for (const resource of resources) resource.dispose();
+  }
+
   removeAssetInstance(assetId) {
     if (this.debugResetConfirmationAssetId === assetId) this.cancelDebugSegmentationReset();
     if (this.legacyRemovalConfirmation?.kind === 'mesh' &&
@@ -4070,7 +4120,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const previewModel = this.assetPreviewModels.get(assetId);
     if (previewModel) {
       previewModel.parent?.remove(previewModel);
-      previewModel.dispose?.();
+      this.disposePreviewModel(previewModel);
       this.assetPreviewModels.delete(assetId);
     }
 
@@ -4347,42 +4397,70 @@ export class Sam3dWorkspaceScene extends xb.Script {
     const count = index?.count ?? geometry.attributes.position.count;
     const materials = Array.isArray(source.material) ? source.material : [source.material];
     const ranges = Array.isArray(source.material) ? geometry.groups : [{start: 0, count, materialIndex: 0}];
+    // Count first so repeated or overlapping material ranges can write straight
+    // into one exact-size index buffer, in first-encounter order.
     const buckets = new Map();
-    for (const range of ranges) {
-      const materialIndex = range.materialIndex ?? 0;
-      if (!materials[materialIndex] || materials[materialIndex].visible === false) continue;
-      const start = Math.max(range.start, geometry.drawRange.start);
-      const end = Math.min(count, range.start + range.count, geometry.drawRange.start + geometry.drawRange.count);
-      for (let i = start; i + 2 < end; i += 3) {
-        const a = index ? index.getX(i) : i;
-        const b = index ? index.getX(i + 1) : i + 1;
-        const c = index ? index.getX(i + 2) : i + 2;
-        const kept = keep[a] && keep[b] && keep[c];
-        const key = materialIndex * 2 + (kept ? 0 : 1);
-        if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push(a, b, c);
+    let length = 0;
+    let maxIndex = 0;
+    const collect = (output) => {
+      for (const range of ranges) {
+        const materialIndex = range.materialIndex ?? 0;
+        if (!materials[materialIndex] || materials[materialIndex].visible === false) continue;
+        const start = Math.max(range.start, geometry.drawRange.start);
+        const end = Math.min(count, range.start + range.count, geometry.drawRange.start + geometry.drawRange.count);
+        const key = materialIndex * 2;
+        let retained = buckets.get(key);
+        let discarded = buckets.get(key + 1);
+        for (let i = start; i + 2 < end; i += 3) {
+          const a = index ? index.getX(i) : i;
+          const b = index ? index.getX(i + 1) : i + 1;
+          const c = index ? index.getX(i + 2) : i + 2;
+          const kept = keep[a] && keep[b] && keep[c];
+          let bucket = kept ? retained : discarded;
+          if (!bucket) {
+            bucket = {count: 0, offset: 0};
+            if (kept) retained = bucket;
+            else discarded = bucket;
+            buckets.set(kept ? key : key + 1, bucket);
+          }
+          if (output) {
+            output[bucket.offset++] = a;
+            output[bucket.offset++] = b;
+            output[bucket.offset++] = c;
+          } else {
+            maxIndex = Math.max(maxIndex, a, b, c);
+            bucket.count += 3;
+          }
+        }
       }
-    }
+    };
+    collect(null);
     if (!buckets.size) return null;
 
     const view = new THREE.BufferGeometry();
     for (const [name, attribute] of Object.entries(geometry.attributes)) view.setAttribute(name, attribute);
     view.morphAttributes = geometry.morphAttributes;
     view.morphTargetsRelative = geometry.morphTargetsRelative;
-    const indices = [];
     const previewMaterials = [];
-    for (const [key, triangles] of buckets) {
+    for (const [key, bucket] of buckets) {
       const material = materials[Math.floor(key / 2)].clone();
       if (key % 2) {
         material.transparent = true;
         material.opacity *= 0.25;
         material.depthWrite = false;
+      } else {
+        // Through a discarded surface, the retained wall of a closed mesh
+        // faces away from the viewer. Show its inside as in Kept-only.
+        material.side = THREE.DoubleSide;
       }
-      view.addGroup(indices.length, triangles.length, previewMaterials.length);
-      for (const vertex of triangles) indices.push(vertex);
+      bucket.offset = length;
+      view.addGroup(length, bucket.count, previewMaterials.length);
+      length += bucket.count;
       previewMaterials.push(material);
     }
-    view.setIndex(indices);
+    const indices = maxIndex >= 65535 ? new Uint32Array(length) : new Uint16Array(length);
+    collect(indices);
+    view.setIndex(new THREE.BufferAttribute(indices, 1));
     view.boundingBox = geometry.boundingBox?.clone() || null;
     view.boundingSphere = geometry.boundingSphere?.clone() || null;
     const preview = source.clone(false);
@@ -4405,7 +4483,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     const selectionsByNodePath = new Map();
     for (const selection of assetRecord.selections || []) {
-      selectionsByNodePath.set(selection.nodePath, new Set(selection.vertexIndices || []));
+      selectionsByNodePath.set(selection.nodePath, selection.vertexIndices || []);
     }
 
     const derivedGroup = new THREE.Group();
@@ -4417,10 +4495,10 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     model.traverse((node) => {
       if (!node.isMesh || !node.geometry?.attributes?.position) return;
-      const keepSet = selectionsByNodePath.get(node.userData?.selectionNodePath);
-      if (!keepSet || keepSet.size === 0) return;
+      const vertexIndices = selectionsByNodePath.get(node.userData?.selectionNodePath);
+      if (!vertexIndices?.length) return;
 
-      const derivedGeometry = this.createKeptOnlyGeometry(node.geometry, keepSet);
+      const derivedGeometry = this.createKeptOnlyGeometry(node.geometry, vertexIndices);
       if (!derivedGeometry) return;
 
       const derivedMaterial = this.cloneDerivedMaterial(node.material);
@@ -4458,34 +4536,49 @@ export class Sam3dWorkspaceScene extends xb.Script {
     return clone;
   }
 
-  createKeptOnlyGeometry(geometry, keepSet) {
+  createKeptOnlyGeometry(geometry, vertexIndices) {
     const positionAttr = geometry.getAttribute('position');
     if (!positionAttr) return null;
 
+    const keep = new Uint8Array(positionAttr.count);
+    for (const index of vertexIndices) keep[index] = 1;
     if (geometry.index) {
       const sourceIndex = geometry.index.array;
-      const keptIndices = [];
+      let length = 0;
+      let maxIndex = 0;
       for (let i = 0; i < sourceIndex.length; i += 3) {
         const a = sourceIndex[i];
         const b = sourceIndex[i + 1];
         const c = sourceIndex[i + 2];
-        if (keepSet.has(a) && keepSet.has(b) && keepSet.has(c)) {
-          keptIndices.push(a, b, c);
+        if (keep[a] && keep[b] && keep[c]) {
+          length += 3;
+          maxIndex = Math.max(maxIndex, a, b, c);
         }
       }
+      if (!length) return null;
 
-      if (!keptIndices.length) {
-        return null;
+      // Match Three.js setIndex's restart-index threshold, even when only
+      // a small low-index region of a large source mesh survives.
+      const indices = maxIndex >= 65535 ? new Uint32Array(length) : new Uint16Array(length);
+      let offset = 0;
+      for (let i = 0; i < sourceIndex.length; i += 3) {
+        const a = sourceIndex[i];
+        const b = sourceIndex[i + 1];
+        const c = sourceIndex[i + 2];
+        if (keep[a] && keep[b] && keep[c]) {
+          indices[offset++] = a;
+          indices[offset++] = b;
+          indices[offset++] = c;
+        }
       }
-
       const derivedGeometry = geometry.clone();
-      derivedGeometry.setIndex(keptIndices);
+      derivedGeometry.setIndex(new THREE.BufferAttribute(indices, 1));
       derivedGeometry.computeVertexNormals();
       // Indexed geometry retains the original position buffer. Bound only
       // vertices still referenced by visible triangles.
       const bounds = new THREE.Box3();
       const point = new THREE.Vector3();
-      for (const index of keptIndices) {
+      for (const index of indices) {
         bounds.expandByPoint(point.fromBufferAttribute(positionAttr, index));
       }
       derivedGeometry.boundingBox = bounds;
@@ -4500,7 +4593,7 @@ export class Sam3dWorkspaceScene extends xb.Script {
       const a = i;
       const b = i + 1;
       const c = i + 2;
-      if (!keepSet.has(a) || !keepSet.has(b) || !keepSet.has(c)) {
+      if (!keep[a] || !keep[b] || !keep[c]) {
         continue;
       }
 
@@ -5775,11 +5868,12 @@ export class Sam3dWorkspaceScene extends xb.Script {
 
     const discardPendingModel = () => {
       previewModel.removeFromParent();
-      previewModel.dispose?.();
+      this.disposePreviewModel(previewModel);
       authoredRoot.removeFromParent();
     };
     try {
       await previewModel.load(assetRecord.glbUrl);
+      this.trackModelResources(previewModel);
     } catch (error) {
       discardPendingModel();
       throw error;

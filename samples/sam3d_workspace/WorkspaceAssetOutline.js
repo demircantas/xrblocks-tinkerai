@@ -482,13 +482,19 @@ function buildEdges(source) {
   const size = bounds.getSize(new THREE.Vector3());
   const tolerance = Math.max(size.x, size.y, size.z, 1e-12) * 1e-7;
   for (let vertex = 0; vertex < vertexCount; vertex++) {
-    const key = [position.getX(vertex) - bounds.min.x, position.getY(vertex) - bounds.min.y,
-      position.getZ(vertex) - bounds.min.z].map((value) => Math.round(value / tolerance)).join(':');
+    const x = Math.round((position.getX(vertex) - bounds.min.x) / tolerance);
+    const y = Math.round((position.getY(vertex) - bounds.min.y) / tolerance);
+    const z = Math.round((position.getZ(vertex) - bounds.min.z) / tolerance);
+    const key = `${x}:${y}:${z}`;
     if (!positions.has(key)) positions.set(key, positions.size);
     welded[vertex] = positions.get(key);
   }
 
+  // A base-N pair is unique while both welded IDs fit in 53 bits together.
+  const stride = positions.size;
+  const numericKeys = Number.isSafeInteger(stride * stride);
   const edges = new Map();
+  const triangle = [0, 0, 0];
   const a = new THREE.Vector3();
   const b = new THREE.Vector3();
   const c = new THREE.Vector3();
@@ -503,7 +509,9 @@ function buildEdges(source) {
     const start = Math.max(range.start, group.start, 0);
     const end = Math.min(count, range.start + range.count, group.start + group.count);
     for (let offset = start; offset + 2 < end; offset += 3) {
-      const triangle = [0, 1, 2].map((i) => index ? index.getX(offset + i) : offset + i);
+      triangle[0] = index ? index.getX(offset) : offset;
+      triangle[1] = index ? index.getX(offset + 1) : offset + 1;
+      triangle[2] = index ? index.getX(offset + 2) : offset + 2;
       a.fromBufferAttribute(position, triangle[0]);
       b.fromBufferAttribute(position, triangle[1]);
       c.fromBufferAttribute(position, triangle[2]);
@@ -518,15 +526,15 @@ function buildEdges(source) {
         const low = Math.min(welded[first], welded[second]);
         const high = Math.max(welded[first], welded[second]);
         if (low === high) continue;
-        const key = `${low}:${high}`;
+        const key = numericKeys ? low * stride + high : `${low}:${high}`;
         const edge = edges.get(key);
         if (!edge) {
           edges.set(key, {first, second, opposite, other: -1, normalA: faceNormal, normalB: null});
         } else if (edge.other === -1) {
           edge.other = opposite;
           // Orient the adjacent face consistently with the first edge.
-          edge.normalB = faceNormal.clone();
-          if (welded[first] === welded[edge.first]) edge.normalB.negate();
+          edge.normalB = welded[first] === welded[edge.first]
+            ? faceNormal.clone().negate() : faceNormal;
         } else {
           // Non-manifold edges remain visible as boundaries.
           edge.other = -2;
