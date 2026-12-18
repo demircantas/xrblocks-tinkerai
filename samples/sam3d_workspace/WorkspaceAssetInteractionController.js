@@ -271,12 +271,13 @@ export class WorkspaceAssetInteractionController {
     return null;
   }
 
-  collectSelectionHits(ray) {
+  collectSelectionHits(ray, onlyAssetId = null) {
     if (!ray) return [];
     this.raycaster.ray.copy(ray);
     const candidates = [];
     const hits = [];
     for (const {assetId, content} of this.assets.values()) {
+      if (onlyAssetId !== null && assetId !== onlyAssetId) continue;
       content.updateWorldMatrix(true, true);
       let nearest = null;
       content.traverseVisible((displayed) => {

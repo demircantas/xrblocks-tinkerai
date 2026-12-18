@@ -21,6 +21,7 @@ import type {PoseEstimator} from '../input/gestures/GestureTypes';
 import {StrokeRecognitionOptions} from '../input/strokes/StrokeRecognitionOptions';
 import {Input} from '../input/Input';
 import {Interaction} from '../interaction/Interaction';
+import type {InteractionHitPolicy} from '../interaction/InteractionTypes';
 import {ReticlePresenter} from '../interaction/ReticlePresenter';
 import {UIRenderer} from '../ui/internal/UIRenderer';
 import {isUIElement} from '../ui/UIElement';
@@ -152,6 +153,16 @@ export class Core {
   onInteractionFrame(listener: () => void): () => void {
     this.interactionFrameListeners.add(listener);
     return () => this.interactionFrameListeners.delete(listener);
+  }
+
+  /** Register an optional source-local targeting policy before capture. */
+  addInteractionHitPolicy(policy: InteractionHitPolicy): () => void {
+    return this.interaction.addHitPolicy(policy);
+  }
+
+  /** Keep a finished application gesture from activating UI by touch. */
+  ignoreDirectTouchUntilExit(controller: import('../input/Controller').Controller): void {
+    this.interaction.ignoreDirectTouchUntilExit(controller);
   }
   private reticleOptions = new ReticleOptions();
   private reticlePresenter = new ReticlePresenter(

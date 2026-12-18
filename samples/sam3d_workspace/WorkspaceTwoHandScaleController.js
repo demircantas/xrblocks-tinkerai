@@ -77,7 +77,7 @@ export class WorkspaceTwoHandScaleController {
     );
   }
 
-  isSourceNearAsset(root, content, source, proximity = SOURCE_PROXIMITY) {
+  isSourceNearAsset(root, content, source, proximity = SOURCE_PROXIMITY, contactPoint = null) {
     if (
       !root?.visible ||
       !content ||
@@ -86,7 +86,8 @@ export class WorkspaceTwoHandScaleController {
       return false;
     }
     source.updateMatrixWorld?.(true);
-    source.getWorldPosition(this.positionA);
+    if (contactPoint) this.positionA.copy(contactPoint);
+    else source.getWorldPosition(this.positionA);
     if (!isFiniteVector(this.positionA)) return false;
     getVisibleBounds(content, this.proximityBounds, this.objectBounds);
     if (this.proximityBounds.isEmpty()) return false;

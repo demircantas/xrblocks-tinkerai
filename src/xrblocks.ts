@@ -88,6 +88,8 @@ export * from './input/Input';
 export type {Controller, ControllerEventMap} from './input/Controller';
 export * from './input/MouseController';
 export type {
+  InteractionHitPolicy,
+  InteractionHitQuery,
   InteractionSource,
   InteractionSourceType,
   PointerEvents,

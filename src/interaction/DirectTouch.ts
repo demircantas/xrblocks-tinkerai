@@ -41,12 +41,29 @@ export class DirectTouch {
     private readonly resolver: HitResolver
   ) {}
 
-  update(inputs: readonly DirectTouchInput[]): DirectTouchContact[] {
+  update(
+    inputs: readonly DirectTouchInput[],
+    acceptHit?: (input: DirectTouchInput, hit: THREE.Intersection) => boolean,
+    canStart?: (controller: Controller) => boolean
+  ): DirectTouchContact[] {
     this.contacts.length = 0;
     this.present.clear();
     for (const input of inputs) {
       this.present.add(input.controller);
       const previous = this.active.get(input.controller);
+      if (!previous && canStart?.(input.controller) === false) {
+        this.awaitingExit.add(input.controller);
+        continue;
+      }
+      const hits = previous?.captureRegion ? undefined : this.registry.intersectionsAt(
+        input.point,
+        previous ? DirectTouch.EXIT_PADDING : 0,
+        previous?.resolved.hitObject
+      );
+      // Exit checks must see physical contacts even when a policy would hide them.
+      const eligibleHits = !previous && !this.awaitingExit.has(input.controller) && acceptHit
+        ? hits!.filter((hit) => acceptHit(input, hit))
+        : hits;
       const resolved = previous?.captureRegion
         ? this.registry.containsPoint(
             previous.captureRegion,
@@ -62,11 +79,7 @@ export class DirectTouch {
             }
           : undefined
         : this.resolver.resolve(
-            this.registry.intersectionsAt(
-              input.point,
-              previous ? DirectTouch.EXIT_PADDING : 0,
-              previous?.resolved.hitObject
-            ),
+            eligibleHits!,
             'direct-touch'
           );
 
@@ -142,6 +155,11 @@ export class DirectTouch {
     return this.active.has(controller)
       ? this.endContact(controller, false, 'source-lost')
       : undefined;
+  }
+
+  /** Prevent a released application gesture from turning into a touch click. */
+  ignoreUntilExit(controller: Controller): void {
+    this.awaitingExit.add(controller);
   }
 
   has(controller: Controller): boolean {

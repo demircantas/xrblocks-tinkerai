@@ -123,9 +123,11 @@ export class WorkspaceAssetToolbox {
       value: DEFAULT_BRUSH_RADIUS,
       style: {flexGrow: 1, flexBasis: 0, height: 36},
       onInput: (radius) => {
-        this.state.brushRadius = radius;
-        this.updateRadiusLabel(radius);
-        onBrushRadiusInput(radius);
+        const accepted = onBrushRadiusInput(radius);
+        const value = Number.isFinite(accepted) ? accepted : radius;
+        if (this.radiusSlider.value !== value) this.radiusSlider.value = value;
+        this.state.brushRadius = value;
+        this.updateRadiusLabel(value);
       },
     });
     this.radiusRow.add(this.radiusLabel, this.radiusSlider);

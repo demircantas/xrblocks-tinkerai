@@ -47,6 +47,11 @@ import {UICard} from '../../ui/components/UICard.js';
 import {createUIBackend} from '../../ui/internal/UIKitBackend.js';
 import {ui} from '../../ui/UI.js';
 import {getSemanticControl, type SemanticControlInput} from '../../interaction/SemanticControl.js';
+import {Interaction} from '../../interaction/Interaction.js';
+import {ScriptsManager} from '../../core/components/ScriptsManager.js';
+import {Script, type SelectEvent, type SelectEndEvent} from '../../core/Script.js';
+import {UIButton} from '../../ui/components/UIButton.js';
+import type {Controller} from '../../input/Controller.js';
 import {Reticle} from '../../interaction/reticle/Reticle.js';
 import {ControllerRayVisual} from '../../input/components/ControllerRayVisual.js';
 import {Sam3dWorkspaceScene} from '../../../samples/sam3d_workspace/Sam3dWorkspaceScene.js';
@@ -157,6 +162,203 @@ function makeInteractionScene() {
   return {scene, asset, left, right, third, start, end};
 }
 
+describe('Workspace priority through the SDK', () => {
+  async function setup() {
+    const fixture = makeInteractionScene();
+    const {scene} = fixture;
+    const callbacks = new ScriptsManager(async () => {});
+    const interaction = new Interaction({callbacks});
+    const bridge = new class extends Script {
+      override onSelectStart(event: SelectEvent) { scene.onSelectStart(event); }
+      override onSelecting(event: SelectEvent) { scene.onSelecting(event); }
+      override onSelectEnd(event: SelectEndEvent) { scene.onSelectEnd(event); }
+    }();
+    const panel = new UICard({size: {width: 0.6, height: 0.8}});
+    panel.userData.isWorkspaceUiRoot = true;
+    const click = vi.fn();
+    const button = new UIButton({label: 'Action', onClick: click});
+    panel.add(button);
+    scene.add(panel);
+    await callbacks.initScript(bridge);
+    await callbacks.initScript(button);
+    interaction.addHitPolicy(scene.workspaceInteractionIntent);
+    const physical = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    interaction.registerHitSurface(physical, button);
+    const previous = core.ignoreDirectTouchUntilExit;
+    core.ignoreDirectTouchUntilExit = (source) => interaction.ignoreDirectTouchUntilExit(source);
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    const frame = (sources: Array<{source: THREE.Group; selected: boolean}>, touch?: THREE.Vector3) => {
+      for (const {source, selected} of sources) source.userData.selected = selected;
+      interaction.update({
+        raySources: sources.map(({source, selected}) => ({
+          controller: source as unknown as Controller, sourceType: 'hand-ray', selected,
+          ray: scene.assetInteractionController.rayFromController(source),
+          intersections: [{object: button, point: new THREE.Vector3(0, 0, -1), distance: 1}],
+        })),
+        directTouches: touch ? [{controller: fixture.left as unknown as Controller,
+          handIndex: 0, point: touch, selected: sources[0]?.selected ?? false}] : [],
+      });
+    };
+    return {...fixture, interaction, button, panel, physical, click, frame, cleanup: () => {
+      interaction.clear();
+      core.ignoreDirectTouchUntilExit = previous;
+      physical.geometry.dispose();
+      (physical.material as THREE.Material).dispose();
+      vi.restoreAllMocks();
+      inputControllers.length = 0;
+    }};
+  }
+
+  it('lets sphere contact win over a UI ray and prevents a touch click on release', async () => {
+    const {scene, left, frame, click, cleanup} = await setup();
+    try {
+      const tip = new THREE.Vector3();
+      Object.assign(left, {inputSource: {hand: {}, handedness: 'left'}});
+      vi.spyOn(scene, 'getNearFieldPoint').mockImplementation((_source, target = new THREE.Vector3()) => target.copy(tip));
+      scene.transformGizmoController.root.getWorldPosition(tip);
+      left.position.copy(tip);
+      frame([{source: left, selected: false}], tip);
+      frame([{source: left, selected: true}], tip);
+      expect(scene.transformGizmoController.isInteracting()).toBe(true);
+      expect(click).not.toHaveBeenCalled();
+      tip.set(0.3, 0, 0);
+      frame([{source: left, selected: false}], tip);
+      frame([{source: left, selected: false}], tip);
+      expect(scene.transformGizmoController.isInteracting()).toBe(false);
+      expect(click).not.toHaveBeenCalled();
+      // A fresh physical touch after leaving the control still works.
+      tip.set(2, 0, 0);
+      frame([{source: left, selected: false}], tip);
+      tip.set(0.3, 0, 0);
+      frame([{source: left, selected: false}], tip);
+      tip.set(2, 0, 0);
+      frame([{source: left, selected: false}], tip);
+      expect(click).toHaveBeenCalledOnce();
+    } finally { cleanup(); }
+  });
+
+  it('keeps a UI press immediate and owned even if the hand later touches the sphere', async () => {
+    const {scene, left, frame, click, cleanup} = await setup();
+    try {
+      const tip = new THREE.Vector3(4, 0, 0);
+      Object.assign(left, {inputSource: {hand: {}, handedness: 'left'}});
+      vi.spyOn(scene, 'getNearFieldPoint').mockImplementation((_source, target = new THREE.Vector3()) => target.copy(tip));
+      left.position.copy(tip);
+      frame([{source: left, selected: false}]);
+      frame([{source: left, selected: true}]);
+      scene.transformGizmoController.root.getWorldPosition(tip);
+      left.position.copy(tip);
+      frame([{source: left, selected: false}]);
+      expect(click).toHaveBeenCalledOnce();
+      expect(scene.transformGizmoController.isInteracting()).toBe(false);
+    } finally { cleanup(); }
+  });
+
+  it('allows a UI click near an asset without physical contact', async () => {
+    const {scene, left, frame, click, cleanup} = await setup();
+    try {
+      Object.assign(left, {inputSource: {hand: {}, handedness: 'left'}});
+      vi.spyOn(scene, 'getNearFieldPoint').mockImplementation((source, target = new THREE.Vector3()) => source.getWorldPosition(target));
+      left.position.set(0, 0, -1.7);
+      frame([{source: left, selected: false}]);
+      frame([{source: left, selected: true}]);
+      frame([{source: left, selected: false}]);
+      expect(click).toHaveBeenCalledOnce();
+      expect(scene.workspaceGestureOwners.size).toBe(0);
+    } finally { cleanup(); }
+  });
+
+  it('allows a UI click from the selected surface when the ray points away', async () => {
+    const {scene, left, frame, click, cleanup} = await setup();
+    try {
+      Object.assign(left, {inputSource: {hand: {}, handedness: 'left'}});
+      vi.spyOn(scene, 'getNearFieldPoint').mockImplementation((source, target = new THREE.Vector3()) => source.getWorldPosition(target));
+      left.position.set(0.205, 0, -2);
+      left.rotation.y = -Math.PI / 2;
+      frame([{source: left, selected: false}]);
+      frame([{source: left, selected: true}]);
+      frame([{source: left, selected: false}]);
+      expect(click).toHaveBeenCalledOnce();
+      expect(scene.workspaceGestureOwners.size).toBe(0);
+    } finally { cleanup(); }
+  });
+
+  it('keeps UI rays available outside XR even at the sphere position', async () => {
+    const {scene, left, frame, click, cleanup} = await setup();
+    try {
+      vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(false);
+      scene.transformGizmoController.root.getWorldPosition(left.position);
+      frame([{source: left, selected: false}]);
+      frame([{source: left, selected: true}]);
+      frame([{source: left, selected: false}]);
+      expect(click).toHaveBeenCalledOnce();
+      expect(scene.transformGizmoController.isInteracting()).toBe(false);
+    } finally { cleanup(); }
+  });
+
+  it('preserves direct UI touch even when the selected surface is aligned', async () => {
+    const {scene, left, physical, frame, click, cleanup} = await setup();
+    try {
+      Object.assign(left, {inputSource: {hand: {}, handedness: 'left'}});
+      vi.spyOn(scene, 'getNearFieldPoint').mockImplementation((source, target = new THREE.Vector3()) => source.getWorldPosition(target));
+      left.position.set(0, 0, -2);
+      physical.position.copy(left.position);
+      physical.updateMatrixWorld(true);
+      frame([{source: left, selected: false}], left.position);
+      expect(scene.workspaceGestureOwners.size).toBe(0);
+      frame([{source: left, selected: false}], new THREE.Vector3(3, 0, -2));
+      expect(click).toHaveBeenCalledOnce();
+    } finally { cleanup(); }
+  });
+
+  it.each([false, true])('starts a pair over ray-only UI with either hand first (%s)', async (reverse) => {
+    const {scene, left, right, third, frame, click, cleanup} = await setup();
+    try {
+      for (const source of [left, right, third]) Object.assign(source, {inputSource: {hand: {}, handedness: 'left'}});
+      vi.spyOn(scene, 'getNearFieldPoint').mockImplementation((source, target = new THREE.Vector3()) => source.getWorldPosition(target));
+      left.position.set(-0.2, 0, -2);
+      right.position.set(0.2, 0, -2);
+      third.position.set(4, 0, 0);
+      frame([{source: left, selected: false}, {source: right, selected: false}, {source: third, selected: false}]);
+      const first = reverse ? right : left;
+      frame([{source: left, selected: first === left}, {source: right, selected: first === right}, {source: third, selected: false}]);
+      expect(scene.workspaceGestureOwners.get(first)?.kind).toBe('pending');
+      frame([{source: left, selected: true}, {source: right, selected: true}, {source: third, selected: false}]);
+      expect(scene.twoHandScaleController.isActive()).toBe(true);
+      const scale = scene.getAssetRoot('mug').scale.x;
+      right.position.x += 0.1;
+      scene.twoHandScaleController.update();
+      expect(scene.getAssetRoot('mug').scale.x).toBeGreaterThan(scale);
+      frame([{source: left, selected: true}, {source: right, selected: true}, {source: third, selected: true}]);
+      frame([{source: left, selected: true}, {source: right, selected: true}, {source: third, selected: false}]);
+      expect(click).toHaveBeenCalledOnce();
+      frame([{source: left, selected: false}, {source: right, selected: true}, {source: third, selected: false}]);
+      expect(scene.workspaceGestureOwners.get(right)?.kind).toBe('spent');
+      frame([{source: left, selected: false}, {source: right, selected: false}, {source: third, selected: false}]);
+      expect(click).toHaveBeenCalledOnce();
+      expect(scene.workspaceGestureOwners.size).toBe(0);
+    } finally { cleanup(); }
+  });
+
+  it('cancels a pair on tracking loss and consumes the remaining release', async () => {
+    const {scene, left, right, frame, interaction, click, cleanup} = await setup();
+    try {
+      for (const source of [left, right]) Object.assign(source, {inputSource: {hand: {}, handedness: 'left'}});
+      vi.spyOn(scene, 'getNearFieldPoint').mockImplementation((source, target = new THREE.Vector3()) => source.getWorldPosition(target));
+      left.position.set(-0.2, 0, -2);
+      right.position.set(0.2, 0, -2);
+      frame([{source: left, selected: true}, {source: right, selected: true}]);
+      expect(scene.twoHandScaleController.isActive()).toBe(true);
+      interaction.removeSource(left as unknown as Controller, 'source-lost');
+      expect(scene.twoHandScaleController.isActive()).toBe(false);
+      expect(scene.workspaceGestureOwners.get(right)?.kind).toBe('spent');
+      frame([{source: right, selected: false}]);
+      expect(scene.workspaceGestureOwners.size).toBe(0);
+      expect(click).not.toHaveBeenCalled();
+    } finally { cleanup(); }
+  });
+});
+
 describe('SAM3D workspace gesture routing', () => {
   afterEach(() => {
     inputControllers.length = 0;
@@ -230,10 +432,12 @@ describe('SAM3D workspace gesture routing', () => {
     uiHit.mockReturnValue({distance: 1.2});
     scene.updateXrUiRayVisibility();
     expect(visual.scale.z).toBe(1.2);
-    scene.gizmoUiSuppressionActive = true;
+    scene.claimWorkspaceSource(left, 'move');
+    uiHit.mockReturnValue(null);
     scene.updateXrUiRayVisibility();
-    expect(visual.visible).toBe(false);
-    scene.gizmoUiSuppressionActive = false;
+    expect(visual.visible).toBe(true);
+    expect(visual.scale.z).toBe(3.5);
+    scene.releaseWorkspaceSource(left);
     left.visible = false;
     scene.updateXrUiRayVisibility();
     expect(visual.visible).toBe(false);
@@ -264,10 +468,10 @@ describe('SAM3D workspace gesture routing', () => {
     scene.assetChooser.close();
     expect(panel.xb.pointerEvents).toBe('auto');
 
-    scene.gizmoUiSuppressionActive = true;
+    scene.workspaceModeTransition = {};
     scene.updateWorkspaceModeNavigation();
     expect(card.xb.pointerEvents).toBe('none');
-    scene.gizmoUiSuppressionActive = false;
+    scene.workspaceModeTransition = null;
     scene.debugUiEnabled = true;
     scene.updateWorkspaceModeNavigation();
     expect(card.visible).toBe(false);
@@ -357,13 +561,13 @@ describe('SAM3D workspace gesture routing', () => {
     scene.updateAssetToolbox();
     expect(toolbox.card.xb.pointerEvents).toBe('auto');
 
-    scene.gizmoUiSuppressionActive = true;
+    scene.workspaceModeTransition = {};
     scene.updateAssetToolbox();
     expect(toolbox.card.xb.pointerEvents).toBe('none');
     expect(toolbox.card.xb.interactionEnabled).toBe(false);
     press('delete')();
     expect(toolbox.confirmingDelete).toBe(false);
-    scene.gizmoUiSuppressionActive = false;
+    scene.workspaceModeTransition = null;
     scene.activeAssetId = null;
     scene.updateAssetToolbox();
     expect(toolbox.card.visible).toBe(false);
@@ -624,14 +828,13 @@ describe('SAM3D workspace gesture routing', () => {
     expect(panel.position.distanceTo(new THREE.Vector3(-2, 1.5, 0.18))).toBeCloseTo(0, 8);
   });
 
-  it('restores panel dragging when XR ends during UI suppression', () => {
-    const {scene} = makeInteractionScene();
+  it('clears source ownership when the XR session ends', () => {
+    const {scene, left} = makeInteractionScene();
     const panel = scene.userFlowPanel = Object.assign(new THREE.Group(), {draggable: true});
-    scene.setWorkspaceUiSuppressed(true);
-    expect(panel.draggable).toBe(false);
+    scene.claimWorkspaceSource(left, 'move');
     scene.onXRSessionEnded();
+    expect(scene.workspaceGestureOwners.size).toBe(0);
     expect(panel.draggable).toBe(true);
-    expect(panel.userData.workspaceDraggableBeforeSuppress).toBeUndefined();
   });
 
   it('ignores UI starts and drops an untracked first claim before another pinch', () => {
@@ -705,19 +908,17 @@ describe('SAM3D workspace gesture routing', () => {
     expect(scene.activeAssetId).toBe('other');
   });
 
-  it('reserves the translation sphere when the fingertip is near it', () => {
+  it('acquires the sphere from physical contact without reserving a larger margin', () => {
     const {scene, left, start, end} = makeInteractionScene();
-    const picker = scene.assetInteractionController;
     const gizmo = scene.transformGizmoController;
-    gizmo.root.updateWorldMatrix(true, true);
-    const point = gizmo.root.getWorldPosition(new THREE.Vector3());
-    expect(gizmo.containsMoveHandlePoint(point, 0.035)).toBe(true);
-    vi.spyOn(scene, 'getNearFieldPoint').mockReturnValue(point);
-    vi.spyOn(gizmo, 'onSelectStart').mockReturnValue(false);
+    vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
+    gizmo.root.getWorldPosition(left.position);
     start(left);
-    expect(picker.selectionCandidates.has(left)).toBe(false);
+    expect(gizmo.isInteracting()).toBe(true);
+    expect(scene.workspaceGestureOwners.get(left)?.kind).toBe('move');
     end(left);
-    expect(scene.activeAssetId).toBe('mug');
+    expect(gizmo.isInteracting()).toBe(false);
+    expect(scene.workspaceGestureOwners.has(left)).toBe(false);
   });
 
   it('blocks other workspace controls while the chooser is open and preserves selection on close', () => {
@@ -792,12 +993,11 @@ describe('SAM3D workspace gesture routing', () => {
     left.position.copy(gizmo.root.localToWorld(new THREE.Vector3(0.17, 0, 0)));
     const direction = other.getWorldPosition(new THREE.Vector3()).sub(left.position).normalize();
     left.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
-    expect(gizmo.findHandleByProximity(left)).toBeNull();
+    expect(gizmo.findHandleByContact(left.getWorldPosition(new THREE.Vector3()))).toBeNull();
     expect(picker.updateHover(left)).toBe('other');
     start(left);
     expect(gizmo.isInteracting()).toBe(false);
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.gizmoUiSuppressionActive).toBe(false);
+    expect(scene.workspaceGestureOwners.has(left)).toBe(false);
     end(left);
     expect(scene.activeAssetId).toBe('other');
   });
@@ -1123,11 +1323,11 @@ describe('SAM3D workspace gesture routing', () => {
     start(left);
     expect(scene.selectionController.isPinching).toBe(true);
     if (surface === 'toolbox') {
-      expect(scene.assetToolbox.card.xb.pointerEvents).toBe('none');
+      expect(scene.assetToolbox.card.xb.pointerEvents).toBe('auto');
       scene.assetToolbox.activate('keep');
       expect(scene.selectionController.getPaintMode()).toBe('discard');
     } else {
-      expect(scene.workspaceModeCard.xb.pointerEvents).toBe('none');
+      expect(scene.workspaceModeCard.xb.pointerEvents).toBe('auto');
       scene.workspaceModeButtons.get('compose').onClick();
       expect(scene.userFlowMode).toBe('segment');
     }
@@ -1219,95 +1419,27 @@ describe('SAM3D workspace gesture routing', () => {
     }
   );
 
-  it('suppresses panels only while a transform or brush stroke owns input', () => {
+  it('keeps other sources and panels interactive during manipulation', () => {
     const {scene, left, right, start, end} = makeInteractionScene();
-    // WorkspaceCard and WorkspaceButton share one backing value for both flags.
-    class Control extends THREE.Group {
-      draggable = true;
-      pointerEvents = 'auto';
-      size = {width: 4, height: 4};
-      get selectable() { return this.pointerEvents !== 'none'; }
-      set selectable(value: boolean) { this.pointerEvents = value ? 'auto' : 'none'; }
-      get ignoreReticleRaycast() { return !this.selectable; }
-      set ignoreReticleRaycast(value: boolean) { this.selectable = !value; }
-    }
-    const panel = () => new Control();
-    scene.mainPanel = panel();
-    scene.selectionPanel = panel();
-    scene.transformPanel = panel();
-    scene.libraryPanel = panel();
-    scene.userFlowPanel = panel();
-    scene.debugUiEnabled = true;
-    scene.mainPanel.userData.isWorkspaceUiRoot = true;
-    const disabledButton = new Control();
-    disabledButton.selectable = false;
-    scene.mainPanel.add(disabledButton);
-    scene.mainPanel.position.z = -4;
-    for (const other of [scene.selectionPanel, scene.transformPanel, scene.libraryPanel, scene.userFlowPanel]) {
-      other.position.x = 10;
-    }
-    scene.add(scene.mainPanel);
-    const reticle = new Reticle();
-    Object.assign(left, {reticle});
-    const expectUiDot = (visible: boolean) => {
-      scene.updateXrUiRayVisibility();
-      expect(reticle.visible).toBe(visible);
-      if (visible) expect(reticle.targetObject).toBe(scene.mainPanel);
-    };
-    vi.spyOn(scene, 'setDebugPanelVisibility').mockRestore();
+    const panel = new UICard({size: {width: 0.6, height: 0.8}});
+    panel.userData.isWorkspaceUiRoot = true;
+    scene.add(panel);
     vi.spyOn(core.renderer.xr, 'isPresenting', 'get').mockReturnValue(true);
-
-    // The source is close to the asset and the sphere, but the panel owns the UI hit.
     scene.transformGizmoController.root.getWorldPosition(left.position);
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.gizmoUiSuppressionActive).toBe(false);
-    expect(scene.mainPanel.selectable).toBe(true);
-    expectUiDot(true);
-    start(left, scene.mainPanel);
-    expect(scene.twoHandScaleClaims.size).toBe(0);
-    expect(scene.assetInteractionController.selectionCandidates.size).toBe(0);
-    end(left);
-
-    start(left, new THREE.Group());
-    expect(scene.transformGizmoController.isInteracting()).toBe(false);
-    end(left);
     start(left);
-    expect(scene.transformGizmoController.isInteracting()).toBe(true);
-    expect(scene.twoHandScaleClaims.size).toBe(0);
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.mainPanel.selectable).toBe(false);
-    expectUiDot(false);
+    expect(scene.workspaceGestureOwners.get(left)?.kind).toBe('move');
+    expect(panel.xb.pointerEvents).toBe('auto');
+    const query = (controller: typeof left) => ({
+      controller, sourceType: 'controller-ray', selected: true,
+      ray: scene.assetInteractionController.rayFromController(controller),
+    });
+    expect(scene.workspaceInteractionIntent.acceptHit(query(left), panel)).toBe(false);
+    right.position.set(10, 0, 0);
+    expect(scene.workspaceInteractionIntent.acceptHit(query(right), panel)).toBe(true);
     end(left);
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.mainPanel.selectable).toBe(true);
-    expectUiDot(true);
-
-    left.position.set(-0.2, 0, -2);
-    start(left);
-    start(right);
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.gizmoUiSuppressionActive).toBe(true);
-    expect(scene.mainPanel.selectable).toBe(false);
-    end(left);
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.mainPanel.selectable).toBe(true);
-    expect(scene.mainPanel.draggable).toBe(true);
-    expectUiDot(true);
-    end(right);
-
-    scene.isSelectionMode = true;
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.gizmoUiSuppressionActive).toBe(false);
-    scene.selectionController = {isPinching: true, activePinchSource: left};
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.mainPanel.selectable).toBe(false);
-    expectUiDot(false);
-    scene.selectionController.isPinching = false;
-    scene.updateTransformGizmoUiSuppression();
-    expect(scene.mainPanel.selectable).toBe(true);
-    expectUiDot(true);
-    expect(disabledButton.selectable).toBe(false);
-    reticle.dispose();
+    expect(scene.workspaceGestureOwners.has(left)).toBe(false);
+    expect(panel.xb.pointerEvents).toBe('auto');
+    panel.dispose();
   });
 
   it('preserves paint and SDK target ownership near the selected asset', () => {

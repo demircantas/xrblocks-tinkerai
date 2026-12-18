@@ -78,6 +78,23 @@ export interface InteractionFrameInput {
   readonly directTouches: readonly DirectTouchInput[];
 }
 
+/** Source-local context for an application's optional hit participation policy. */
+export interface InteractionHitQuery {
+  readonly controller: Controller;
+  readonly sourceType: InteractionSourceType;
+  readonly selected: boolean;
+  readonly ray?: THREE.Ray;
+  readonly point?: THREE.Vector3;
+}
+
+/** Optional source-local policy. Existing captures always retain ownership. */
+export interface InteractionHitPolicy {
+  /** Return false to omit a public surface from new targeting. */
+  acceptHit(query: InteractionHitQuery, surface: THREE.Object3D): boolean;
+  /** Return false when the application intends to acquire this press itself. */
+  allowNativeScale?(query: InteractionHitQuery): boolean;
+}
+
 /** Mutable internal storage for one controller's current logical source. */
 export class InteractionSourceState {
   source: InteractionSource;

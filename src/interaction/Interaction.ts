@@ -24,6 +24,8 @@ import {
   type GlobalInteractionHook,
   type InteractionDependencies,
   type InteractionFrameInput,
+  type InteractionHitPolicy,
+  type InteractionHitQuery,
   InteractionSourceState,
   type RaySourceInput,
   type ResolvedRay,
@@ -120,6 +122,7 @@ export class Interaction {
     readonly THREE.Object3D[]
   >();
   private readonly captures = new Map<Controller, ActiveCapture>();
+  private readonly hitPolicies = new Set<InteractionHitPolicy>();
   /** Cursor slots of each object with an edge that shows pointers. */
   private readonly cursorSlots = new WeakMap<
     THREE.Object3D,
@@ -207,7 +210,15 @@ export class Interaction {
 
     const snapshots = this.frameSnapshots;
     snapshots.length = 0;
-    const touchContacts = this.directTouch.update(frame.directTouches);
+    const touchContacts = this.hitPolicies.size
+      ? this.directTouch.update(frame.directTouches, (input, hit) => {
+          const query: InteractionHitQuery = {
+            controller: input.controller, sourceType: 'direct-touch',
+            selected: input.selected, point: input.point,
+          };
+          return this.acceptHit(query, hit);
+        }, (controller) => !this.captures.has(controller))
+      : this.directTouch.update(frame.directTouches);
     for (const contact of touchContacts) {
       const snapshot = this.processTouchContact(contact);
       if (contact.phase !== 'end') snapshots.push(snapshot);
@@ -283,6 +294,25 @@ export class Interaction {
     options?: HitSurfaceOptions
   ): () => void {
     return this.registry.register(physical, logical, options);
+  }
+
+  /** Register an opt-in policy for new source-local targets. */
+  addHitPolicy(policy: InteractionHitPolicy): () => void {
+    this.hitPolicies.add(policy);
+    return () => this.hitPolicies.delete(policy);
+  }
+
+  /** Prevent a completed application gesture from becoming a touch click. */
+  ignoreDirectTouchUntilExit(controller: Controller): void {
+    this.directTouch.ignoreUntilExit(controller);
+  }
+
+  private acceptHit(query: InteractionHitQuery, hit: THREE.Intersection): boolean {
+    const surface = this.registry.resolve(hit.object).logical;
+    for (const policy of this.hitPolicies) {
+      if (!policy.acceptHit(query, surface)) return false;
+    }
+    return true;
   }
 
   /**
@@ -603,7 +633,16 @@ export class Interaction {
 
     const intersections =
       input.intersections ?? this.collectIntersections(input, previousSelected);
-    const resolved = this.resolver.resolve(intersections, input.sourceType);
+    const query: InteractionHitQuery | undefined = this.hitPolicies.size
+      ? {controller: input.controller, sourceType: input.sourceType,
+          selected: snapshot.selected, ray: snapshot.ray}
+      : undefined;
+    // A captured SDK control keeps its normal release and completion behavior.
+    const captured = this.captures.get(input.controller)?.kind === 'target';
+    const eligible = query && !captured
+      ? intersections.filter((hit) => this.acceptHit(query, hit))
+      : intersections;
+    const resolved = this.resolver.resolve(eligible, input.sourceType);
     let gazeCompleted = false;
     if (input.sourceType === 'gaze') {
       const semantic = resolved?.semanticControl
@@ -669,7 +708,11 @@ export class Interaction {
     snapshot.selected = true;
     const resolved = this.resolvedRays.get(controller);
 
-    const claimedScale = this.runManipulationTransition(() =>
+    const allowScale = !this.hitPolicies.size || [...this.hitPolicies].every((policy) =>
+      policy.allowNativeScale?.({controller, sourceType: snapshot.sourceType,
+        selected: snapshot.selected, ray: snapshot.ray}) !== false
+    );
+    const claimedScale = allowScale && this.runManipulationTransition(() =>
       this.manipulation.tryClaimScale(snapshot)
     );
     if (this.suppressedUntilRelease.has(controller)) return;

@@ -9,7 +9,7 @@ const MOVE_HANDLE_RADIUS = 0.03;
 const HANDLE_OPACITY = 0.5;
 const HOVER_OPACITY = 1.0;
 const ACTIVE_OPACITY = 1.0;
-const DIRECT_GRAB_SPHERE_THRESHOLD = MOVE_HANDLE_RADIUS;
+const CONTACT_PADDING = 0.005;
 
 function isFinitePosition(position) {
   return Number.isFinite(position.x) && Number.isFinite(position.y) &&
@@ -21,10 +21,12 @@ export class TransformGizmoController {
     sceneRoot,
     onTransformChanged = () => {},
     onStatus = () => {},
+    getContactPoint = (source, target) => source.getWorldPosition(target),
   } = {}) {
     this.sceneRoot = sceneRoot;
     this.onTransformChanged = onTransformChanged;
     this.onStatus = onStatus;
+    this.getContactPoint = getContactPoint;
 
     this.root = new THREE.Group();
     this.root.name = 'TransformGizmoRoot';
@@ -103,11 +105,11 @@ export class TransformGizmoController {
     return !!this.activeInteraction;
   }
 
-  onSelectStart(event, {competingAsset = false} = {}) {
+  onSelectStart(event) {
     if (!this.enabled || !this.target || this.activeInteraction) return false;
     const controller = event.source.controller;
     if (!isTransformSourceHeld(controller)) return false;
-    const hit = this.findHandleHit(event, controller, competingAsset);
+    const hit = this.findHandleHit(event, controller);
     if (!hit) return false;
 
     const interaction = this.beginInteraction(hit, controller);
@@ -237,7 +239,12 @@ export class TransformGizmoController {
       target;
   }
 
-  findHandleHit(event, controller, competingAsset) {
+  findHandleHit(event, controller) {
+    if (xb.core.renderer?.xr?.isPresenting) {
+      const point = this.getContactPoint(controller, this.pointerWorldPosition);
+      const contact = this.findHandleByContact(point);
+      if (contact) return contact;
+    }
     const controllerId = xb.user.controllers.indexOf(controller);
     const intersection = event.intersection || (controllerId >= 0
       ? xb.user.getRayIntersection(controllerId)
@@ -257,58 +264,23 @@ export class TransformGizmoController {
       }
     }
 
-    if (xb.core.renderer?.xr?.isPresenting) {
-      return this.findHandleByProximity(controller, competingAsset);
-    }
-
     return null;
   }
 
-  findHandleByProximity(controller, competingAsset = false) {
-    controller.updateMatrixWorld(true);
-    const controllerWorld = controller.getWorldPosition(this.pointerWorldPosition).clone();
-    let bestHit = null;
-    let bestDistance = Infinity;
-
-    for (const mesh of this.handles) {
-      const handle = mesh.userData?.transformHandle;
-      if (!handle || !mesh.visible) continue;
-      const localPoint = mesh.worldToLocal(controllerWorld.clone());
-      let score = Infinity;
-      let hitPointLocal = null;
-
-      if (handle.name === 'move') {
-        score = localPoint.length();
-        const radius = competingAsset ? MOVE_HANDLE_RADIUS : DIRECT_GRAB_SPHERE_THRESHOLD;
-        if (score <= radius) {
-          hitPointLocal = new THREE.Vector3(0, 0, 0);
-        }
-      }
-
-      if (!hitPointLocal || score >= bestDistance) continue;
-      bestDistance = score;
-      bestHit = {
-        intersection: {
-          point: mesh.localToWorld(hitPointLocal.clone()),
-          object: mesh,
-        },
-        object: mesh,
-        handle,
-      };
-    }
-
-    return bestHit;
-  }
-
-  containsMoveHandlePoint(point, tolerance = 0) {
-    if (!point || !this.enabled || !this.root.visible) return false;
-    const handle = this.handles.find((mesh) => mesh.visible && mesh.userData?.transformHandle?.name === 'move');
-    if (!handle) return false;
-    const local = handle.worldToLocal(this.handleLocalPoint.copy(point));
-    const scale = handle.getWorldScale(this.tmpScale);
+  /** Test the physical contact point in world meters, independently of the ray. */
+  findHandleByContact(point) {
+    if (!point || !this.enabled || !this.root.visible) return null;
+    const mesh = this.handles.find((handle) => handle.visible && handle.userData?.transformHandle?.name === 'move');
+    if (!mesh) return null;
+    mesh.updateWorldMatrix(true, false);
+    const local = mesh.worldToLocal(this.handleLocalPoint.copy(point));
+    const scale = mesh.getWorldScale(this.tmpScale);
     const minScale = Math.min(Math.abs(scale.x), Math.abs(scale.y), Math.abs(scale.z));
-    return minScale > 0 && local.length() <= MOVE_HANDLE_RADIUS + tolerance / minScale;
+    if (minScale <= 0 || local.length() > MOVE_HANDLE_RADIUS + CONTACT_PADDING / minScale) return null;
+    return {intersection: {point: mesh.getWorldPosition(new THREE.Vector3()), object: mesh},
+      object: mesh, handle: mesh.userData.transformHandle};
   }
+
 
   beginInteraction(hit, controller) {
     this.updateTargetWorldPose();
@@ -400,8 +372,8 @@ export class TransformGizmoController {
     let count = 0;
     if (xb.core.renderer?.xr?.isPresenting) {
       for (const controller of xb.core.input?.controllers || []) {
-        controller.getWorldPosition(controllerPositions[count] ??= new THREE.Vector3());
-        count++;
+        const point = this.getContactPoint(controller, controllerPositions[count] ??= new THREE.Vector3());
+        if (point) count++;
       }
     }
 
@@ -431,7 +403,9 @@ export class TransformGizmoController {
 
     if (handle.name === 'move') {
       const score = localPoint.length();
-      return score <= DIRECT_GRAB_SPHERE_THRESHOLD ? score : Infinity;
+      const scale = mesh.getWorldScale(this.tmpScale);
+      const minScale = Math.min(Math.abs(scale.x), Math.abs(scale.y), Math.abs(scale.z));
+      return minScale > 0 && score <= MOVE_HANDLE_RADIUS + CONTACT_PADDING / minScale ? score : Infinity;
     }
 
     return Infinity;
